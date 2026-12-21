@@ -1,6 +1,7 @@
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from typing import Literal
 
 from . import rules
 from .models import Assessment, Budget, Condition, Cost, Job, Outcome, ScorePart, Status
@@ -9,7 +10,7 @@ from .profile import Profile
 
 def schedule(job: Job, profile: Profile) -> ScorePart:
     reasons = []
-    units = 2
+    units: Literal[0, 1, 2] = 2
     if job.hours is None:
         reasons.append("часы не указаны")
         units = 1
@@ -19,10 +20,10 @@ def schedule(job: Job, profile: Profile) -> ScorePart:
             units = 0
     if job.calls is not None and job.calls > profile.max_calls:
         reasons.append(f"созвонов больше {profile.max_calls}")
-        units = min(units, 1)
+        units = 1 if units else 0
     if profile.prefer_async and job.asynchronous is False:
         reasons.append("нужна синхронная работа")
-        units = min(units, 1)
+        units = 1 if units else 0
     return ScorePart("График", profile.weights.schedule, units, ", ".join(reasons))
 
 
@@ -37,7 +38,7 @@ def budget(value: Budget | None, profile: Profile) -> ScorePart:
     if value is None:
         return ScorePart("Бюджет", weight, 1, "сумма не указана")
     amount = format_money(value)
-    target = profile.hourly.get(value.currency)
+    target = next((rate for code, rate in profile.hourly.items() if code == value.currency), None)
     if target is None:
         return ScorePart("Бюджет", weight, 1, f"{amount}, нет ориентира в этой валюте")
     hours = 1 if value.kind == "hourly" else value.estimated_hours
@@ -135,4 +136,5 @@ def assess(job: Job, profile: Profile, now: datetime) -> Assessment:
         reasons=tuple(unknown),
         parts=parts,
     )
-    return replace(result, notify=result.score >= threshold)
+    score = result.score
+    return replace(result, notify=score is not None and score >= threshold)

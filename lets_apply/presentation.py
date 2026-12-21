@@ -59,7 +59,7 @@ def draft(job: Job, result: Assessment, profile: Profile) -> str:
 def clarification(job: Job, result: Assessment) -> str:
     if result.outcome != Outcome.CHECK:
         raise ValueError("Уточнение недоступно")
-    if result.selected.cost == Cost.UNKNOWN:
+    if result.selected is None or result.selected.cost == Cost.UNKNOWN:
         return "Сначала проверь, можно ли связаться с заказчиком бесплатно."
     ru = job.language == "ru"
     questions = []
@@ -109,7 +109,7 @@ def card(job: Job, result: Assessment, details: bool = False) -> str:
 def action_text(job: Job, result: Assessment, profile: Profile) -> str:
     if result.outcome == Outcome.CHECK:
         text = clarification(job, result)
-        if result.selected.cost == Cost.UNKNOWN:
+        if result.selected is None or result.selected.cost == Cost.UNKNOWN:
             return text
         label = "Уточнение"
     else:
