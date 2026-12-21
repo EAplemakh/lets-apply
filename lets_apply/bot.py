@@ -6,8 +6,11 @@ from aiogram import Dispatcher, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject, CommandStart, Filter
 from aiogram.filters.callback_data import CallbackData
+from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from . import application_bot
+from .application_bot import contains_button
 from .demo import DEMO_COMMANDS, changed_rate, publications
 from .models import Outcome
 from .presentation import action_text, card
@@ -21,6 +24,9 @@ HELP = (
     "/check — заказы, где нужно уточнить условия\n"
     "/pause и /resume — приостановить и возобновить доставку находок\n"
     "/saved — закладки. «Скрыть» убирает заказ из закладок.\n"
+    "/applications — активные и закрытые сделки. На карточке нажми «Сделка», "
+    "затем «Уточнил» или «Откликнулся».\n"
+    "/continue и /cancel — продолжить или отменить ввод по сделке\n"
     "/start — подборка после первого обхода\n"
     "/sources — состояние источников и время следующего обхода\n"
     "/demo worldwide — пример, условия нужно уточнить\n"
@@ -98,6 +104,7 @@ def keyboard(
         )
         if url := item.snapshot.job.application_url:
             rows.append([InlineKeyboardButton(text="Открыть форму на Himalayas", url=url)])
+        rows.append([button("Сделка", "deal")])
     bookmark = (
         button("Убрать из закладок", "remove")
         if item.state == "saved"
@@ -152,7 +159,7 @@ def overview(
             rows.append(
                 [InlineKeyboardButton(text=f"{index}. Открыть карточку", callback_data=data.pack())]
             )
-    lines.append("\n/today · /check · /saved — закладки · /help — команды и примеры")
+    lines.append("\n/today · /check · /saved · /applications — сделки · /help — команды и примеры")
     if any(name == "Himalayas" for i in items for name, _ in i.snapshot.links):
         rows.append([InlineKeyboardButton(text="Источник Himalayas", url="https://himalayas.app")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
@@ -289,12 +296,6 @@ async def saved(message: Message, store: Store) -> None:
         await message.answer(render(item), reply_markup=keyboard(item))
 
 
-def contains_button(markup: InlineKeyboardMarkup | None, data: str | None) -> bool:
-    return bool(
-        markup and any(b.callback_data == data for row in markup.inline_keyboard for b in row)
-    )
-
-
 async def handle_button(query: CallbackQuery, callback_data: Button, store: Store) -> None:
     if not isinstance(query.message, Message):
         return
@@ -318,6 +319,11 @@ async def handle_button(query: CallbackQuery, callback_data: Button, store: Stor
     other = await store.suggestion(item, now) if data.action == "merge" else None
     if not contains_button(keyboard(item, data.expanded, other), query.data):
         await query.answer("Действие недоступно")
+        return
+
+    if data.action == "deal":
+        await query.answer()
+        await application_bot.show_deal(query.message, store, item)
         return
 
     if data.action in ("ask", "draft"):
@@ -363,8 +369,12 @@ def create_dispatcher(store: Store, active_sources: tuple[Source, ...] = SOURCES
     router.message.register(saved, Command("saved"))
     router.callback_query.register(handle_button, Button.filter())
     router.callback_query.register(next_checks, CheckPage.filter())
+    application_bot.register(router)
     router.callback_query.register(old_button)
 
-    dispatcher = Dispatcher(store=store, active_sources=active_sources)
+    # Finish binding a ForceReply prompt before processing the user's next update.
+    dispatcher = Dispatcher(
+        store=store, active_sources=active_sources, events_isolation=SimpleEventIsolation()
+    )
     dispatcher.include_router(router)
     return dispatcher

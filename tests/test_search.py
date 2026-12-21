@@ -72,6 +72,14 @@ async def test_slow_api_does_not_block_start_and_delivers(store):
             assert "Вымышленный" not in card.text
             links = [b.url for row in card.reply_markup.inline_keyboard for b in row if b.url]
             assert links == [job["guid"], job["applicationLink"]]
+            form = next(
+                b
+                for row in card.reply_markup.inline_keyboard
+                for b in row
+                if b.url == job["applicationLink"]
+            )
+            assert form.callback_data is None
+            assert await store.applications() == []
             await owner.send("/start")
             overview = owner.chat.messages[-1]
             assert "Проверить · 1" in overview.text

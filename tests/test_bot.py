@@ -1,3 +1,5 @@
+from dataclasses import replace
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -5,8 +7,10 @@ from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
 from aiogram.test import Blueprint, BotTestEnvironment, build_environment
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
+from lets_apply.applications import Action
 from lets_apply.bot import create_dispatcher
 from lets_apply.database import open_database
+from lets_apply.demo import publications
 from lets_apply.profile import EXAMPLE, load_profile
 from lets_apply.store import Store
 
@@ -37,7 +41,8 @@ async def test_start_then_details(telegram: BotTestEnvironment):
     assert "Вымышленный заказ" in original
     assert "Проверить · 90/100" in original
     assert "Почему такой балл" not in original
-    [button, ask], links, actions = card.reply_markup.inline_keyboard
+    [button, ask], links, [deal], actions = card.reply_markup.inline_keyboard
+    assert deal.text == "Сделка"
     assert [b.text for b in links] == ["Источник A", "Источник B"]
     assert [b.text for b in actions] == ["Сохранить", "Скрыть"]
     assert ask.text == "Уточнить условия"
@@ -244,3 +249,147 @@ async def test_manual_merge_and_remove_bookmark(telegram):
     await owner.click(find_button(merged, "Убрать"), message=merged)
     await owner.send("/saved")
     assert "пока нет" in owner.chat.messages[-1].text
+
+
+async def click(owner, label, message=None):
+    item = message or owner.chat.messages[-1]
+    await owner.click(find_button(item, label), message=item)
+    return owner.chat.messages[-1]
+
+
+async def reply(owner, text):
+    await owner.send(text, reply_to=owner.chat.messages[-1])
+    return owner.chat.messages[-1]
+
+
+async def test_manual_tracking_and_cancel(telegram, sessions):
+    owner = telegram.user(OWNER)
+    store = Store(sessions, OWNER, load_profile(EXAMPLE))
+    await owner.send("/demo ready")
+    card = owner.chat.messages[-1]
+    await click(owner, "Черновик")
+    blank = await click(owner, "Сделка", card)
+    assert "Без статуса" in blank.text
+    await owner.send("/applications")
+    assert "пока нет" in owner.chat.messages[-1].text
+    asked = await click(owner, "Уточнил", blank)
+    await click(owner, "Уточнил", blank)
+    assert isinstance(list(telegram.calls)[-1], AnswerCallbackQuery)
+    assert len(await store.history(1)) == 1
+    await click(owner, "Ответили на уточнение", asked)
+    applied = await click(owner, "Откликнулся")
+    await click(owner, "Канал связи")
+    await reply(owner, "email")
+    await click(owner, "Заметка")
+    await reply(owner, "Проверить <смету> & сроки")
+    assert "Проверить <смету> & сроки" in owner.chat.messages[-1].text
+    await click(owner, "Ответили", applied)
+    assert isinstance(list(telegram.calls)[-1], AnswerCallbackQuery)
+    answered = await click(owner, "Ответили")
+    prompt = await click(owner, "Договорились")
+    await owner.send("/applications")
+    assert "Ответили" in owner.chat.messages[-1].text
+    assert "/continue" in owner.chat.messages[-1].text
+    await owner.send("450 USD")
+    assert "Ответь" in owner.chat.messages[-1].text
+    await owner.send("/cancel")
+    assert await store.form() is None
+    await click(owner, "Договорились", answered)
+    await owner.send("123 USD", reply_to=prompt)
+    assert "Ответь" in owner.chat.messages[-1].text
+    await owner.send("/continue")
+    assert "сумму договора" in owner.chat.messages[-1].text
+    await reply(owner, "45 EUR")
+    assert "валюту" in owner.chat.messages[-1].text
+    agreed = await reply(owner, "450 usd")
+    assert "450,00 USD" in agreed.text and "Канал · email" in agreed.text
+    history = await click(owner, "История")
+    assert "Договорились" in history.text and "смету" in history.text
+    earlier = await click(owner, "Раньше")
+    assert "Ответили на уточнение" in earlier.text and "Уточнил" in earlier.text
+    assert "450,00 USD" in (await click(owner, "К сделке")).text
+
+
+async def test_payment_survives_restart_and_correction(tmp_path):
+    path = tmp_path / "deals.sqlite"
+    for restart in range(3):
+        world = Blueprint()
+        world.add_private_chat(world.add_user(id=OWNER))
+        async with open_database(path) as db:
+            store = Store(db, OWNER, load_profile(EXAMPLE))
+            async with build_environment(world, create_dispatcher(store)) as env:
+                owner = env.user(OWNER)
+                if restart == 0:
+                    await owner.send("/demo ready")
+                    await click(owner, "Сделка")
+                    await click(owner, "Откликнулся")
+                    await click(owner, "Ответили")
+                    await click(owner, "Договорились")
+                    await reply(owner, "450 USD")
+                    await click(owner, "В работе")
+                    await click(owner, "Жду оплату")
+                    assert "Проверь дату" in (await reply(owner, "31.02.2025")).text
+                    waiting = await reply(owner, "22.12.2025")
+                    await click(owner, "Оплачено")
+                    await click(owner, "Оплачено", waiting)
+                    assert isinstance(list(env.calls)[-1], AnswerCallbackQuery)
+                    assert "Валюта сделки" in (await reply(owner, "410 RUB")).text
+                    date_prompt = await reply(owner, "410,15")
+                    assert "дату получения" in date_prompt.text
+                    assert (await store.form()).amount == 41015
+                    assert (await store.history(1))[0].deal.received is None
+                elif restart == 1:
+                    await owner.send("/continue")
+                    assert "410,15 USD" in owner.chat.messages[-1].text
+                    assert "в будущем" in (await reply(owner, "01.01.2999")).text
+                    paid = await reply(owner, "20.12.2025")
+                    assert "Оплачено" in paid.text and "410,15 USD" in paid.text
+                    assert "450,00 USD" in paid.text
+                    await click(owner, "Исправить платёж")
+                    await reply(owner, "425.09 USD")
+                    await reply(owner, "21.12.2025")
+                    await owner.send("/demo rate")
+                    assert "55 USD/ч" in owner.chat.messages[-1].text
+                    await click(owner, "Скрыть")
+                else:
+                    await owner.send("/applications")
+                    assert "Закрытые · 1" in owner.chat.messages[-1].text
+                    final = await click(owner, "№1")
+                    assert "450,00 USD" in final.text and "425,09 USD · 21.12.2025" in final.text
+                    history = await click(owner, "История")
+                    assert "410,15 USD" in history.text and "425,09 USD" in history.text
+                    assert len(await store.history(1, limit=20)) == 7
+                    undone = await click(owner, "Отменить последнее", final)
+                    assert "410,15 USD" in undone.text
+                    reopened = await click(owner, "Отменить последнее")
+                    assert "Жду оплату" in reopened.text and "Получено" not in reopened.text
+                    assert "Изменение отменено" in (await click(owner, "История")).text
+
+
+async def test_application_pages_and_unpaid_outcome(telegram, sessions):
+    owner = telegram.user(OWNER)
+    store = Store(sessions, OWNER, load_profile(EXAMPLE))
+    now = datetime.now(UTC)
+    for i in range(8):
+        (post,) = publications("ru", now)
+        job = replace(post.job, url=f"https://example.org/{i}")
+        (item,) = await store.ingest([replace(post, job=job, external_id=str(i))], now)
+        await store.change(item.id, 0, Action.APPLY, now)
+    await owner.send("/applications")
+    first = owner.chat.messages[-1]
+    assert "Активные · 8" in first.text and "№1 · " not in first.text
+    last = await click(owner, "Следующие")
+    assert "№1 · " in last.text
+    await click(owner, "№1")
+    await click(owner, "Закрыть без оплаты")
+    assert len(await store.history(1)) == 1
+    closed = await click(owner, "Сам отказался")
+    assert "Сам отказался" in closed.text
+    await owner.send("/applications")
+    assert "Активные · 7" in owner.chat.messages[-1].text
+    assert "Закрытые · 1" in (await click(owner, "Следующие")).text
+    await click(owner, "№1")
+    await click(owner, "Отменить последнее")
+    await click(owner, "Отменить последнее")
+    await owner.send("/applications")
+    assert "Отменённые · 1" in (await click(owner, "Следующие")).text

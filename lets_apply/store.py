@@ -6,11 +6,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import TypeAdapter
-from sqlalchemy import Select, and_, or_, select, text, update
+from sqlalchemy import Select, and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .applications import INPUT, Action, Deal
 from .collection import (
     Batch,
     Posting,
@@ -21,7 +23,15 @@ from .collection import (
     summarize,
     url_key,
 )
-from .database import Notice, Order, Paused, Publication, SourceState
+from .database import (
+    ApplicationEvent,
+    ApplicationForm,
+    Notice,
+    Order,
+    Paused,
+    Publication,
+    SourceState,
+)
 from .models import Job, Outcome
 from .profile import Profile
 
@@ -490,11 +500,130 @@ class Store:
             order.revision += 1
             return replace(item, state=state, revision=order.revision)
 
+    def _events(self, order_id: int) -> Select[ApplicationEvent]:
+        return (
+            select(ApplicationEvent)
+            .where(
+                ApplicationEvent.owner_id == self.owner_id, ApplicationEvent.order_id == order_id
+            )
+            .order_by(ApplicationEvent.id.desc())
+        )
+
+    async def history(
+        self, order_id: int, before: int = 0, limit: int = 5
+    ) -> list[ApplicationEvent]:
+        query = self._events(order_id)
+        if before:
+            query = query.where(ApplicationEvent.id < before)
+        async with self.sessions() as session:
+            return list(await session.scalars(query.limit(limit)))
+
+    async def applications(self) -> list[tuple[ApplicationEvent, Job]]:
+        latest = (
+            select(func.max(ApplicationEvent.id))
+            .where(ApplicationEvent.owner_id == self.owner_id)
+            .group_by(ApplicationEvent.order_id)
+        )
+        async with self.sessions() as session:
+            rows = await session.execute(
+                select(ApplicationEvent, Order.snapshot)
+                .join(Order)
+                .where(ApplicationEvent.id.in_(latest))
+                .order_by(ApplicationEvent.id.desc())
+            )
+            return [(event, SNAPSHOT.validate_json(snapshot).job) for event, snapshot in rows]
+
+    async def form(self) -> ApplicationForm | None:
+        async with self.sessions() as session:
+            return await session.get(ApplicationForm, self.owner_id)
+
+    async def cancel_form(self) -> bool:
+        async with self._transaction() as session:
+            form = await session.get(ApplicationForm, self.owner_id)
+            if not form:
+                return False
+            await session.delete(form)
+            return True
+
+    async def save_form(self, form: ApplicationForm, previous_prompt: int = 0) -> bool:
+        async with self._transaction() as session:
+            pending = await session.get(ApplicationForm, self.owner_id)
+            if (pending.prompt_id if pending else 0) != previous_prompt:
+                return False
+            if form.owner_id != self.owner_id or form.action not in INPUT:
+                return False
+            current = await session.scalar(self._events(form.order_id).limit(1))
+            if (
+                not current
+                or current.id != form.revision
+                or form.action not in current.deal.actions()
+            ):
+                return False
+            await session.merge(form)
+            return True
+
+    async def change(
+        self,
+        order_id: int,
+        revision: int,
+        action: Action,
+        now: datetime,
+        *,
+        prompt_id: int | None = None,
+        value: str = "",
+    ) -> ApplicationEvent | None:
+        async with self._transaction() as session:
+            if not await self._order(session, order_id):
+                return None
+            current = await session.scalar(self._events(order_id).limit(1))
+            deal = current.deal if current else Deal()
+            if revision != (current.id if current else 0) or action not in deal.actions():
+                return None
+            form = await session.get(ApplicationForm, self.owner_id)
+            amount = None
+            if action in INPUT:
+                if not form or (form.order_id, form.revision, form.action, form.prompt_id) != (
+                    order_id,
+                    revision,
+                    action,
+                    prompt_id,
+                ):
+                    return None
+                amount = form.amount
+                await session.delete(form)
+            elif form and form.order_id == order_id:
+                return None
+
+            previous = revision
+            if action == Action.UNDO:
+                # Append a new revision, but skip the undone change on the next undo.
+                assert current
+                parent = await session.scalar(
+                    self._events(order_id).where(ApplicationEvent.id == current.previous)
+                )
+                updated = parent.deal if parent else Deal()
+                previous = parent.previous if parent else 0
+            else:
+                today = now.astimezone(ZoneInfo("Europe/Moscow")).date()
+                updated = deal.change(action, today, value, amount)
+            event = ApplicationEvent(
+                owner_id=self.owner_id,
+                order_id=order_id,
+                previous=previous,
+                created=int(now.timestamp()),
+                action=action,
+                snapshot=updated.model_dump_json(),
+            )
+            session.add(event)
+            await session.flush()
+            return event
+
     async def suggestion(self, item: Item, now: datetime) -> Item | None:
         job = item.snapshot.job
         if not key(job.company):
             return None
         async with self._transaction() as session:
+            tracked = await session.scalar(self._events(item.id).limit(1))
             rows = await session.scalars(
                 select(Order)
                 .join(Publication)
@@ -509,6 +638,8 @@ class Store:
                 .order_by(Order.id)
             )
             for order in rows:
+                if tracked and await session.scalar(self._events(order.id).limit(1)):
+                    continue
                 other = await self._refresh(session, order, now)
                 if other.snapshot.links and possible_duplicate(job, other.snapshot.job):
                     return other
@@ -526,6 +657,11 @@ class Store:
                     return None
             if not possible_duplicate(item.snapshot.job, other.snapshot.job):
                 return None
+            # Keep the identity of the tracked order. Two timelines cannot be combined safely.
+            if await session.scalar(self._events(source.id).limit(1)):
+                if await session.scalar(self._events(target.id).limit(1)):
+                    return None
+                target, source = source, target
             await session.execute(
                 update(Publication)
                 .where(Publication.owner_id == self.owner_id, Publication.order_id == source.id)

@@ -9,6 +9,8 @@ from sqlalchemy import URL, Connection, ForeignKeyConstraint, UniqueConstraint, 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from .applications import Action, Deal
+
 
 class Base(DeclarativeBase):
     pass
@@ -23,6 +25,39 @@ class Order(Base):
     state: Mapped[str] = mapped_column(default="new")
     revision: Mapped[int] = mapped_column(default=0)
     snapshot: Mapped[str] = mapped_column(default="")
+
+
+class ApplicationEvent(Base):
+    __tablename__ = "application_events"
+    __table_args__ = (
+        ForeignKeyConstraint(["owner_id", "order_id"], ["orders.owner_id", "orders.id"]),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int]
+    order_id: Mapped[int]
+    previous: Mapped[int]
+    created: Mapped[int]
+    action: Mapped[Action]
+    snapshot: Mapped[str]
+
+    @property
+    def deal(self) -> Deal:
+        return Deal.model_validate_json(self.snapshot)
+
+
+class ApplicationForm(Base):
+    __tablename__ = "application_forms"
+    __table_args__ = (
+        ForeignKeyConstraint(["owner_id", "order_id"], ["orders.owner_id", "orders.id"]),
+    )
+
+    owner_id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int]
+    revision: Mapped[int]
+    action: Mapped[Action]
+    prompt_id: Mapped[int]
+    amount: Mapped[int | None]
 
 
 class Publication(Base):
