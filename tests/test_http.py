@@ -103,3 +103,27 @@ def test_retry_delay():
     assert retry_seconds("600", now) == 600
     assert retry_seconds("bad", now) == 0
     assert 60 <= retry_seconds(format_datetime(now + timedelta(minutes=1)), now) <= 61
+
+
+async def test_two_domains_same_ip_separate_pools(monkeypatch):
+    from lets_apply.http import HN_HOST
+
+    lookup = AsyncMock(return_value=[(0, 0, 0, "", ("8.8.8.8", 443))])
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    transports = {}
+
+    async def transport(self, request):
+        assert request.url.host == "8.8.8.8"
+        assert request.headers["host"] == request.extensions["sni_hostname"]
+        transports[request.headers["host"]] = self
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", transport)
+    async with client() as http:
+        await read_json(http, "search")
+        await read_json(http, f"https://{HN_HOST}/v0/item/123.json")
+        for path in ["user/someone.json", "item/0.json", "item/-2.json", "updates.json"]:
+            with pytest.raises(SourceError, match="URL"):
+                await read_json(http, f"https://{HN_HOST}/v0/{path}")
+    assert transports[HOST] is not transports[HN_HOST]
+    assert lookup.await_count == 2

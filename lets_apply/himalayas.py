@@ -11,7 +11,7 @@ import httpx
 from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-from .collection import Batch, Posting
+from .collection import Batch, Posting, weekly_hours
 from .http import ResponseError, client, read_json
 from .models import Budget, Condition, Job, Status
 
@@ -66,15 +66,6 @@ class Vacancy(BaseModel):
             and self.currency in ("USD", "RUB", "EUR", "GBP")
         ):
             budget = Budget(int(Decimal(str(self.minSalary)) * 100), self.currency)
-        # Avoid treating the upper bound of a range as exact hours.
-        hours = re.search(
-            r"(?<![\d.,–—-])(\d{1,3})\s*(?:h(?:ours?|rs?)?|ч(?:ас(?:а|ов)?)?)"
-            r"\s*(?:/\s*|per |a |в )(?:week|неделю|нед)\b",
-            text,
-            re.I,
-        )
-        if hours and re.search(r"(?:[-–—]|\bto|\bдо)\s*$", text[: hours.start()], re.I):
-            hours = None
         job = Job(
             title=" ".join(self.title.split()),
             company=" ".join(self.companyName.split()),
@@ -85,7 +76,7 @@ class Vacancy(BaseModel):
             discovered_at=now,
             updated_at=datetime.fromtimestamp(self.pubDate, UTC) if self.pubDate else None,
             budget=budget,
-            hours=int(hours[1]) if hours else None,
+            hours=weekly_hours(text),
         )
         locations = {v.casefold() for v in self.locationRestrictions or []}
         if self.timezoneRestrictions and not any(

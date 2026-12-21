@@ -42,6 +42,9 @@ class Publication(Base):
     payload: Mapped[str]
     expires_at: Mapped[int | None]
     checked_at: Mapped[int | None]
+    thread_id: Mapped[int | None]
+    freelance: Mapped[bool] = mapped_column(default=False)
+    listed: Mapped[bool] = mapped_column(default=True)
 
 
 class SourceState(Base):
@@ -57,6 +60,11 @@ class SourceState(Base):
     pages: Mapped[int] = mapped_column(default=0)
     received: Mapped[int] = mapped_column(default=0)
     duplicates: Mapped[int] = mapped_column(default=0)
+    added: Mapped[int] = mapped_column(default=0)
+    errors: Mapped[int] = mapped_column(default=0)
+    cursor: Mapped[str | None]
+    digest: Mapped[str | None]
+    reasons: Mapped[str | None]
 
 
 class Notice(Base):

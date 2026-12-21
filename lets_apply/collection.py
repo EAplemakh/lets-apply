@@ -17,6 +17,8 @@ class Posting:
     external_id: str
     job: Job
     expires_at: datetime | None = None
+    thread_id: int | None = None
+    freelance: bool = False
 
 
 @dataclass(frozen=True)
@@ -106,3 +108,20 @@ class Batch:
     closed: tuple[str, ...] = ()
     pages: int = 0
     duplicates: int = 0
+    cursor: str | None = None
+    skipped: int = 0
+    errors: int = 0
+    threads: tuple[int, ...] = ()
+
+
+def weekly_hours(text: str) -> int | None:
+    # Avoid treating the upper bound of a range as exact hours.
+    hours = re.search(
+        r"(?<![\d.,–—-])(\d{1,3})\s*(?:h(?:ours?|rs?)?|ч(?:ас(?:а|ов)?)?)"
+        r"\s*(?:/\s*|per |a |в )(?:week|неделю|нед)\b",
+        text,
+        re.I,
+    )
+    if hours and re.search(r"(?:[-–—]|\bto|\bдо)\s*$", text[: hours.start()], re.I):
+        hours = None
+    return int(hours[1]) if hours else None

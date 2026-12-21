@@ -1,6 +1,7 @@
-"""Read-only HTTP for the configured source. Never fetch links from job descriptions."""
+"""Read-only HTTP with one IP-pinned connection pool per API domain."""
 
 import asyncio
+import re
 import socket
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -9,6 +10,8 @@ from ipaddress import ip_address
 import httpx
 
 HOST = "himalayas.app"
+HN_HOST = "hacker-news.firebaseio.com"
+HN_LIMIT = 4
 MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -36,30 +39,40 @@ async def resolve(host: str) -> str:
 
 
 class PublicTransport(httpx.AsyncHTTPTransport):
+    def __init__(self, host: str, limit: int) -> None:
+        super().__init__(trust_env=False, limits=httpx.Limits(max_connections=limit))
+        self.host = host
+
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         url = request.url
         if (
             url.scheme != "https"
-            or url.host != HOST
+            or url.host != self.host
             or url.port is not None
             or url.userinfo
             or request.method != "GET"
-            or not url.path.startswith("/jobs/api/")
+            or not (
+                (self.host == HOST and url.path.startswith("/jobs/api/"))
+                or (
+                    self.host == HN_HOST
+                    and re.fullmatch(r"/v0/(?:user/whoishiring|item/[1-9][0-9]*)\.json", url.path)
+                )
+            )
         ):
             raise SourceError("URL")
         # Connect to the validated literal without another DNS lookup. Keep the original
         # Host header and use the domain for SNI and certificate verification.
-        request.url = url.copy_with(host=await resolve(HOST))
-        request.headers["Host"] = HOST
-        request.extensions["sni_hostname"] = HOST
+        request.url = url.copy_with(host=await resolve(self.host))
+        request.headers["Host"] = self.host
+        request.extensions["sni_hostname"] = self.host
         return await super().handle_async_request(request)
 
 
 def client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
         base_url=f"https://{HOST}/jobs/api/",
-        transport=transport
-        or PublicTransport(trust_env=False, limits=httpx.Limits(max_connections=2)),
+        transport=transport or PublicTransport(HOST, 2),
+        mounts=None if transport else {f"https://{HN_HOST}": PublicTransport(HN_HOST, HN_LIMIT)},
         timeout=httpx.Timeout(10, connect=5),
         follow_redirects=False,
         trust_env=False,

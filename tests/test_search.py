@@ -15,6 +15,7 @@ from lets_apply.database import Notice, open_database
 from lets_apply.himalayas import SOURCE
 from lets_apply.http import client
 from lets_apply.search import background, deliver_one, search_once
+from lets_apply.sources import HN
 from lets_apply.store import Store
 
 OWNER = 101
@@ -44,6 +45,7 @@ async def test_slow_api_does_not_block_start_and_delivers(store):
     now = datetime.now(UTC)
     job = vacancy(expiryDate=int(now.timestamp()) + 86400)
     await store.complete_search(SOURCE, Batch([]), now - timedelta(hours=2))
+    await store.complete_search(HN.name, Batch([]), now, HN.interval)
 
     async def api(request):
         ready.set()

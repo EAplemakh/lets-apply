@@ -1,4 +1,6 @@
+import json
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from aiogram import Dispatcher, Router
 from aiogram.enums import ChatType
@@ -7,15 +9,16 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from .demo import DEMO_COMMANDS, changed_rate, publications
-from .himalayas import SOURCE
 from .models import Outcome
 from .presentation import action_text, card
+from .sources import SOURCES
 from .store import Item, Store
 
 HELP = (
-    "Бот ищет заказы на Himalayas. Отклики отправляешь только ты.\n"
+    "Бот ищет заказы на Himalayas и Hacker News. Отклики отправляешь только ты.\n"
     "/saved — закладки. «Скрыть» убирает заказ из закладок.\n"
-    "/start — подборка после первого обхода Himalayas\n"
+    "/start — подборка после первого обхода\n"
+    "/sources — состояние источников и время следующего обхода\n"
     "/demo worldwide — пример, условия нужно уточнить\n"
     "/demo ready — все условия подтверждены, два источника\n"
     "/demo rate — изменить ставку ready на 55 USD/ч\n"
@@ -120,10 +123,12 @@ def render(item: Item, expanded: bool = False, other: Item | None = None) -> str
     return body if len(body) <= 4000 else body[:3999] + "…"
 
 
-async def overview(message: Message, items: list[Item], error: bool) -> None:
-    lines = ["Himalayas · последние находки"]
+def overview(
+    items: list[Item], title: str, error: bool = False
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    lines = [title]
     if error:
-        lines.append("Последний обход не удался. Бот повторит попытку автоматически.")
+        lines.append("Есть ошибки сбора. Подробности в /sources.")
     if not items and not error:
         lines.append("Совпадений пока нет. Поиск продолжится автоматически.")
     rows: list[list[InlineKeyboardButton]] = []
@@ -135,7 +140,8 @@ async def overview(message: Message, items: list[Item], error: bool) -> None:
         for item in group:
             result = item.snapshot.result
             index = len(rows) + 1
-            lines.append(f"{index}. {result.score}/100 · {item.snapshot.job.title[:100]}")
+            names = ", ".join(dict.fromkeys(name for name, _ in item.snapshot.links))
+            lines.append(f"{index}. {result.score}/100 · {names} · {item.snapshot.job.title[:100]}")
             if result.reasons:
                 lines.append(" · ".join(result.reasons)[:230])
             data = Button(action="open", order_id=item.id, revision=item.revision, expanded=False)
@@ -143,17 +149,53 @@ async def overview(message: Message, items: list[Item], error: bool) -> None:
                 [InlineKeyboardButton(text=f"{index}. Открыть карточку", callback_data=data.pack())]
             )
     lines.append("\n/saved — закладки · /help — команды и примеры")
-    rows.append([InlineKeyboardButton(text="Источник Himalayas", url="https://himalayas.app")])
-    await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    if any(name == "Himalayas" for i in items for name, _ in i.snapshot.links):
+        rows.append([InlineKeyboardButton(text="Источник Himalayas", url="https://himalayas.app")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+def local_time(stamp: int | None) -> str:
+    if stamp is None:
+        return "—"
+    return datetime.fromtimestamp(stamp, ZoneInfo("Europe/Moscow")).strftime("%d.%m %H:%M")
+
+
+async def sources(message: Message, store: Store) -> None:
+    lines = ["Сбор объявлений · МСК"]
+    for source in SOURCES:
+        state = await store.source_state(source.name)
+        lines.append(f"\n{source.name} · каждые {source.interval // 60} мин")
+        if not state:
+            lines.append("Первый обход ещё не завершён")
+            continue
+        lines.append(f"Попытка {local_time(state.attempt)} · успех {local_time(state.success)}")
+        lines.append(f"Следующий обход {local_time(state.due)}")
+        if state.error:
+            lines.append(f"Ошибка · {state.error} · подряд {state.failures}")
+        if state.success is not None or state.errors:
+            lines.append(f"Последний сбор · новых {state.added} · дублей {state.duplicates}")
+            if state.errors:
+                lines.append(f"Частичный сбор · ошибок комментариев {state.errors}")
+            reasons = json.loads(state.reasons or "{}")
+            if reasons:
+                lines.append("Отсев · " + ", ".join(f"{r} ({n})" for r, n in reasons.items()))
+    await message.answer("\n".join(lines))
 
 
 async def start(message: Message, command: CommandObject, store: Store) -> None:
     if command.command == "start":
-        state = await store.source_state(SOURCE)
-        if state:
-            await overview(
-                message, await store.recent(SOURCE, datetime.now(UTC)), bool(state.error)
-            )
+        now = datetime.now(UTC)
+        states = [await store.source_state(source.name) for source in SOURCES]
+        if any(states):
+            items = {}
+            for state in states:
+                if state:
+                    for found in await store.recent(state.source, now):
+                        items[found.id] = found
+            best = sorted(items.values(), key=lambda i: i.snapshot.result.score or 0, reverse=True)
+            errors = any(s and (s.error or s.errors) for s in states)
+            body, markup = overview(best[:7], "Последние находки", errors)
+            await message.answer(body, reply_markup=markup)
             return
     scenario = "worldwide" if command.command == "start" else command.args
     if command.command == "help" or not scenario or scenario not in DEMO_COMMANDS:
@@ -245,6 +287,7 @@ def create_dispatcher(store: Store) -> Dispatcher:
     router.callback_query.filter(owner)
     router.message.register(start, CommandStart())
     router.message.register(start, Command("demo", "help"))
+    router.message.register(sources, Command("sources"))
     router.message.register(saved, Command("saved"))
     router.callback_query.register(handle_button, Button.filter())
     router.callback_query.register(old_button)
