@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections import Counter
 from collections.abc import AsyncIterator, Iterable
@@ -7,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from pydantic import TypeAdapter
-from sqlalchemy import and_, or_, select, text, update
+from sqlalchemy import Select, and_, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .collection import (
@@ -20,7 +21,7 @@ from .collection import (
     summarize,
     url_key,
 )
-from .database import Notice, Order, Publication, SourceState
+from .database import Notice, Order, Paused, Publication, SourceState
 from .models import Job, Outcome
 from .profile import Profile
 
@@ -69,6 +70,7 @@ class Store:
         self.sessions = sessions
         self.owner_id = owner_id
         self.profile = profile
+        self.ready = asyncio.Event()
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[AsyncSession]:
@@ -281,17 +283,21 @@ class Store:
                 rejected["Удалено или вне темы"] = batch.skipped
             digest = []
             ids = dict.fromkeys([await self._upsert(session, p) for p in batch.postings])
-            if batch.threads:
-                # The thread left the search window. Its saved orders remain accessible.
+            if batch.full_window or batch.threads:
+                # Leaving a feed or a monthly thread is not proof of closure. Keep bookmarks.
+                listed = (
+                    Publication.thread_id.in_(batch.threads)
+                    if batch.threads
+                    else Publication.external_id.in_([p.external_id for p in batch.postings])
+                )
                 await session.execute(
                     update(Publication)
                     .where(
                         Publication.owner_id == self.owner_id,
                         Publication.source == source,
-                        Publication.thread_id.is_not(None),
-                        Publication.listed != Publication.thread_id.in_(batch.threads),
+                        Publication.listed != listed,
                     )
-                    .values(listed=Publication.thread_id.in_(batch.threads))
+                    .values(listed=listed)
                 )
             for external_id in batch.closed:
                 row = await session.get(Publication, (self.owner_id, source, external_id))
@@ -313,29 +319,45 @@ class Store:
                     rejected.update({r.partition(" — ")[0] for r in result.reasons})
                 if item.state == "hidden":
                     continue
-                if initial:
+                if initial and not previous:
                     date = item.snapshot.job.published_at
-                    if (
-                        not previous
-                        and result.notify
-                        and date
-                        and now - timedelta(days=1) <= date <= now
-                    ):
+                    if result.notify and date and now - timedelta(days=1) <= date <= now:
                         digest.append((result.score, order_id))
                     continue
                 notice = await session.get(Notice, (self.owner_id, order_id))
-                if not notice and result.notify and (not previous or not previous.result.notify):
+                if (
+                    not initial
+                    and not notice
+                    and result.notify
+                    and (not previous or not previous.result.notify)
+                ):
                     session.add(Notice(owner_id=self.owner_id, order_id=order_id, due=stamp))
                 elif notice and notice.status == "sent" and previous != item.snapshot:
                     notice.status = "pending"
                     notice.due = stamp
-            if digest:
+            if digest and not (batch.errors and batch.cursor is None):
                 ids_to_send = [i for _, i in sorted(digest, reverse=True)[:7]]
                 state.digest = json.dumps({"orders": ids_to_send, "due": stamp})
             state.reasons = json.dumps(dict(rejected.most_common()), ensure_ascii=False)
 
+    async def paused(self) -> bool:
+        async with self.sessions() as session:
+            return await session.get(Paused, self.owner_id) is not None
+
+    async def set_paused(self, paused: bool) -> None:
+        async with self._transaction() as session:
+            current = await session.get(Paused, self.owner_id)
+            if paused and not current:
+                session.add(Paused(owner_id=self.owner_id))
+            elif not paused and current:
+                await session.delete(current)
+        if not paused:
+            self.ready.set()
+
     async def take_digest(self, now: datetime) -> tuple[str, list[Item]] | None:
         async with self._transaction() as session:
+            if await session.get(Paused, self.owner_id):
+                return None
             states = await session.scalars(
                 select(SourceState).where(
                     SourceState.owner_id == self.owner_id, SourceState.digest.is_not(None)
@@ -353,12 +375,8 @@ class Store:
                     order = await self._order(session, order_id)
                     if order and order.state != "hidden":
                         item = await self._refresh(session, order, now)
-                        date = item.snapshot.job.published_at
-                        if (
-                            item.snapshot.result.notify
-                            and date
-                            and now - timedelta(days=1) <= date <= now
-                        ):
+                        # Freshness was checked when queued. A pause can last days.
+                        if item.snapshot.result.outcome != Outcome.HIDE:
                             items.append(item)
                 if items:
                     return state.source, items
@@ -394,22 +412,51 @@ class Store:
                     notice.status = "pending"
                     notice.due = int(now.timestamp())
 
+    def _active(self, sources: tuple[str, ...], now: datetime) -> Select[Order]:
+        return (
+            select(Order)
+            .join(Publication)
+            .where(
+                Order.owner_id == self.owner_id,
+                Order.state != "hidden",
+                Publication.source.in_(sources),
+                Publication.listed,
+                or_(Publication.expires_at.is_(None), Publication.expires_at > now.timestamp()),
+            )
+            .distinct()
+            .order_by(Order.id.desc())
+        )
+
+    async def browse(
+        self, sources: tuple[str, ...], now: datetime, *, checks: bool = False, before: int = 0
+    ) -> list[Item]:
+        """Return today's ranked matches, or up to eight checks for a seven-item page."""
+        since = now - timedelta(days=1)
+        query = self._active(sources, now)
+        if before:
+            query = query.where(Order.id < before)
+        if not checks:
+            query = query.where(Publication.first_seen >= since.isoformat())
+        async with self._transaction() as session:
+            orders = await session.scalars(query)
+            items = []
+            for order in orders:
+                item = await self._refresh(session, order, now)
+                outcome = item.snapshot.result.outcome
+                if checks:
+                    if outcome == Outcome.CHECK:
+                        items.append(item)
+                        if len(items) == 8:
+                            break
+                elif outcome != Outcome.HIDE and since <= item.snapshot.job.discovered_at <= now:
+                    items.append(item)
+            if checks:
+                return items
+            return sorted(items, key=lambda i: i.snapshot.result.score or 0, reverse=True)
+
     async def recent(self, source: str, now: datetime) -> list[Item]:
         async with self._transaction() as session:
-            orders = await session.scalars(
-                select(Order)
-                .join(Publication)
-                .where(
-                    Order.owner_id == self.owner_id,
-                    Order.state != "hidden",
-                    Publication.source == source,
-                    Publication.listed,
-                    or_(Publication.expires_at.is_(None), Publication.expires_at > now.timestamp()),
-                )
-                .distinct()
-                .order_by(Order.id.desc())
-                .limit(120)
-            )
+            orders = await session.scalars(self._active((source,), now).limit(120))
             items = [await self._refresh(session, order, now) for order in orders]
             visible = [i for i in items if i.snapshot.result.outcome != Outcome.HIDE]
             return sorted(visible, key=lambda i: i.snapshot.result.score or 0, reverse=True)[:7]
@@ -502,6 +549,8 @@ class Store:
 
     async def claim(self, now: datetime) -> tuple[Item, int | None] | None:
         async with self._transaction() as session:
+            if await session.get(Paused, self.owner_id):
+                return None
             pending = await session.scalars(
                 select(Notice)
                 .where(
@@ -516,7 +565,7 @@ class Store:
                 assert order is not None
                 item = await self._refresh(session, order, now)
                 if item.state == "hidden" or (
-                    notice.message_id is None and not item.snapshot.result.notify
+                    notice.message_id is None and item.snapshot.result.outcome == Outcome.HIDE
                 ):
                     notice.status = "skipped"
                     continue

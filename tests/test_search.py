@@ -15,7 +15,7 @@ from lets_apply.database import Notice, open_database
 from lets_apply.himalayas import SOURCE
 from lets_apply.http import client
 from lets_apply.search import background, deliver_one, search_once
-from lets_apply.sources import HN
+from lets_apply.sources import HIMALAYAS, HN
 from lets_apply.store import Store
 
 OWNER = 101
@@ -62,7 +62,7 @@ async def test_slow_api_does_not_block_start_and_delivers(store):
         asyncio.timeout(5),
     ):
         owner = env.user(OWNER)
-        async with background(store, http, env.bot):
+        async with background(store, http, env.bot, (HIMALAYAS, HN)):
             await ready.wait()
             await owner.send("/start")
             assert "Совпадений пока нет" in owner.chat.messages[-1].text

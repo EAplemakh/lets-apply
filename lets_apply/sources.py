@@ -6,7 +6,7 @@ from datetime import datetime
 
 import httpx
 
-from . import himalayas, hn
+from . import feeds, himalayas, hn
 from .collection import Batch
 from .store import Store
 
@@ -16,6 +16,7 @@ class Source:
     name: str
     interval: int
     collect: Callable[[Store, httpx.AsyncClient, datetime], Awaitable[Batch]]
+    feed_url: str | None = None
 
 
 async def search_himalayas(store: Store, http: httpx.AsyncClient, now: datetime) -> Batch:
@@ -28,6 +29,15 @@ async def search_hn(store: Store, http: httpx.AsyncClient, now: datetime) -> Bat
     return await hn.collect(http, now, state.cursor if state else None, bookmarks)
 
 
+def feed_source(feed: feeds.Feed) -> Source:
+    async def search(store: Store, http: httpx.AsyncClient, now: datetime) -> Batch:
+        state = await store.source_state(feed.name)
+        return await feeds.collect(feed, http, now, state.cursor if state else None)
+
+    return Source(feed.name, feed.minutes * 60, search, feed.url)
+
+
 HIMALAYAS = Source(himalayas.SOURCE, 3600, search_himalayas)
 HN = Source(hn.SOURCE, hn.INTERVAL, search_hn)
-SOURCES = (HIMALAYAS, HN)
+PYTHON = feed_source(feeds.PYTHON)
+SOURCES = (HIMALAYAS, HN, PYTHON)

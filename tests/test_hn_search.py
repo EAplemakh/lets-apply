@@ -222,7 +222,7 @@ async def test_stalled_hn_does_not_block_himalayas_or_buttons_and_cancels(store)
         client(httpx.MockTransport(api)) as http,
         asyncio.timeout(4),
     ):
-        async with background(store, http, env.bot):
+        async with background(store, http, env.bot, (HIMALAYAS, HN)):
             owner = env.user(OWNER)
             card = await owner.chat.wait_for_message(lambda m: "Himalayas" in (m.text or ""))
             await owner.click(card.reply_markup.inline_keyboard[0][0], message=card)

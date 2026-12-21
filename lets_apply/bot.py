@@ -11,11 +11,15 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from .demo import DEMO_COMMANDS, changed_rate, publications
 from .models import Outcome
 from .presentation import action_text, card
-from .sources import SOURCES
+from .sources import SOURCES, Source
 from .store import Item, Store
 
 HELP = (
-    "Бот ищет заказы на Himalayas и Hacker News. Отклики отправляешь только ты.\n"
+    "Бот ищет заказы на Himalayas, Hacker News и в лентах RSS/Atom. "
+    "Отклики отправляешь только ты.\n"
+    "/today — до семи лучших находок за 24 часа\n"
+    "/check — заказы, где нужно уточнить условия\n"
+    "/pause и /resume — приостановить и возобновить доставку находок\n"
     "/saved — закладки. «Скрыть» убирает заказ из закладок.\n"
     "/start — подборка после первого обхода\n"
     "/sources — состояние источников и время следующего обхода\n"
@@ -30,7 +34,7 @@ HELP = (
     "/demo unknown — цена отклика неизвестна\n"
     "/demo fixed — фиксированная сумма без оценки часов"
 )
-STALE = "Карточка изменилась. Открой её заново через /start, /saved или /demo."
+STALE = "Карточка изменилась. Открой её заново через /start, /today, /check, /saved или /demo."
 
 
 class OwnerPrivateChat(Filter):
@@ -148,7 +152,7 @@ def overview(
             rows.append(
                 [InlineKeyboardButton(text=f"{index}. Открыть карточку", callback_data=data.pack())]
             )
-    lines.append("\n/saved — закладки · /help — команды и примеры")
+    lines.append("\n/today · /check · /saved — закладки · /help — команды и примеры")
     if any(name == "Himalayas" for i in items for name, _ in i.snapshot.links):
         rows.append([InlineKeyboardButton(text="Источник Himalayas", url="https://himalayas.app")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
@@ -160,9 +164,11 @@ def local_time(stamp: int | None) -> str:
     return datetime.fromtimestamp(stamp, ZoneInfo("Europe/Moscow")).strftime("%d.%m %H:%M")
 
 
-async def sources(message: Message, store: Store) -> None:
+async def sources(message: Message, store: Store, active_sources: tuple[Source, ...]) -> None:
     lines = ["Сбор объявлений · МСК"]
-    for source in SOURCES:
+    if await store.paused():
+        lines.append("Уведомления на паузе · /resume")
+    for source in active_sources:
         state = await store.source_state(source.name)
         lines.append(f"\n{source.name} · каждые {source.interval // 60} мин")
         if not state:
@@ -173,19 +179,29 @@ async def sources(message: Message, store: Store) -> None:
         if state.error:
             lines.append(f"Ошибка · {state.error} · подряд {state.failures}")
         if state.success is not None or state.errors:
-            lines.append(f"Последний сбор · новых {state.added} · дублей {state.duplicates}")
+            if source.feed_url and not state.pages:
+                lines.append("HTTP 304 · лента не изменилась")
+            else:
+                lines.append(f"Последний сбор · новых {state.added} · дублей {state.duplicates}")
             if state.errors:
-                lines.append(f"Частичный сбор · ошибок комментариев {state.errors}")
+                kind = "XML и записей" if source.feed_url else "комментариев"
+                lines.append(f"Частичный сбор · ошибок {kind} {state.errors}")
             reasons = json.loads(state.reasons or "{}")
             if reasons:
                 lines.append("Отсев · " + ", ".join(f"{r} ({n})" for r, n in reasons.items()))
-    await message.answer("\n".join(lines))
+        if len("\n".join(lines)) > 3000:
+            await message.answer("\n".join(lines))
+            lines.clear()
+    if lines:
+        await message.answer("\n".join(lines))
 
 
-async def start(message: Message, command: CommandObject, store: Store) -> None:
+async def start(
+    message: Message, command: CommandObject, store: Store, active_sources: tuple[Source, ...]
+) -> None:
     if command.command == "start":
         now = datetime.now(UTC)
-        states = [await store.source_state(source.name) for source in SOURCES]
+        states = [await store.source_state(source.name) for source in active_sources]
         if any(states):
             items = {}
             for state in states:
@@ -209,6 +225,60 @@ async def start(message: Message, command: CommandObject, store: Store) -> None:
     if scenario == "rate":
         (item,) = await store.ingest([changed_rate(item.snapshot.job.discovered_at, now)], now)
     await message.answer(render(item), reply_markup=keyboard(item))
+
+
+async def notifications(message: Message, command: CommandObject, store: Store) -> None:
+    pause = command.command == "pause"
+    await store.set_paused(pause)
+    if pause:
+        await message.answer(
+            "Уведомления на паузе. Поиск продолжается. Находки доступны в /today и /check. "
+            "Чтобы получить накопившиеся уведомления, отправь /resume."
+        )
+    else:
+        await message.answer("Уведомления включены. Отправлю накопившиеся находки по очереди.")
+
+
+async def browse(
+    message: Message, command: CommandObject, store: Store, active_sources: tuple[Source, ...]
+) -> None:
+    checks = command.command == "check"
+    names = tuple(s.name for s in active_sources)
+    items = await store.browse(names, datetime.now(UTC), checks=checks)
+    if checks:
+        await show_checks(message, items)
+        return
+    count = sum(i.snapshot.result.outcome == Outcome.CHECK for i in items)
+    title = f"Находки за последние 24 часа · всего {len(items)} · для проверки {count}"
+    body, markup = overview(items[:7], title)
+    await message.answer(body, reply_markup=markup)
+
+
+class CheckPage(CallbackData, prefix="checks"):
+    before: int
+
+
+async def show_checks(message: Message, items: list[Item]) -> None:
+    body, markup = overview(items[:7], "Нужно уточнить условия · сначала новые")
+    if markup and len(items) > 7:
+        data = CheckPage(before=items[6].id)
+        markup.inline_keyboard.append(
+            [InlineKeyboardButton(text="Следующие →", callback_data=data.pack())]
+        )
+    await message.answer(body, reply_markup=markup)
+
+
+async def next_checks(
+    query: CallbackQuery, callback_data: CheckPage, store: Store, active_sources: tuple[Source, ...]
+) -> None:
+    message = query.message
+    if not isinstance(message, Message) or not contains_button(message.reply_markup, query.data):
+        await query.answer("Действие недоступно")
+        return
+    await query.answer()
+    names = tuple(s.name for s in active_sources)
+    items = await store.browse(names, datetime.now(UTC), checks=True, before=callback_data.before)
+    await show_checks(message, items)
 
 
 async def saved(message: Message, store: Store) -> None:
@@ -280,7 +350,7 @@ async def old_button(query: CallbackQuery) -> None:
     await query.answer("Действие недоступно")
 
 
-def create_dispatcher(store: Store) -> Dispatcher:
+def create_dispatcher(store: Store, active_sources: tuple[Source, ...] = SOURCES) -> Dispatcher:
     router = Router(name="orders")
     owner = OwnerPrivateChat(store.owner_id)
     router.message.filter(owner)
@@ -288,10 +358,13 @@ def create_dispatcher(store: Store) -> Dispatcher:
     router.message.register(start, CommandStart())
     router.message.register(start, Command("demo", "help"))
     router.message.register(sources, Command("sources"))
+    router.message.register(browse, Command("today", "check"))
+    router.message.register(notifications, Command("pause", "resume"))
     router.message.register(saved, Command("saved"))
     router.callback_query.register(handle_button, Button.filter())
+    router.callback_query.register(next_checks, CheckPage.filter())
     router.callback_query.register(old_button)
 
-    dispatcher = Dispatcher(store=store)
+    dispatcher = Dispatcher(store=store, active_sources=active_sources)
     dispatcher.include_router(router)
     return dispatcher

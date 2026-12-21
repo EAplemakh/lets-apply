@@ -1,0 +1,4 @@
+# Вымышленный пример. В feeds.yaml укажи только проверенные публичные ленты.
+- name: Example Jobs
+  url: https://jobs.example.org/feed.xml
+  minutes: 60

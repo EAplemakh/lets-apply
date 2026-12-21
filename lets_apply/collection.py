@@ -112,6 +112,7 @@ class Batch:
     skipped: int = 0
     errors: int = 0
     threads: tuple[int, ...] = ()
+    full_window: bool = False
 
 
 def weekly_hours(text: str) -> int | None:

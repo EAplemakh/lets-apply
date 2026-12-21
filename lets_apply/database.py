@@ -67,6 +67,12 @@ class SourceState(Base):
     reasons: Mapped[str | None]
 
 
+class Paused(Base):
+    __tablename__ = "paused"
+
+    owner_id: Mapped[int] = mapped_column(primary_key=True)
+
+
 class Notice(Base):
     __tablename__ = "outbox"
     __table_args__ = (

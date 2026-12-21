@@ -37,7 +37,9 @@ async def search_once(
 async def deliver_one(store: Store, bot: Bot, now: datetime) -> bool:
     if digest := await store.take_digest(now):
         source, items = digest
-        body, markup = overview(items, f"{source} · первый обход · за последние сутки")
+        body, markup = overview(
+            items, f"{source} · первый обход · за последние сутки на момент сбора"
+        )
         try:
             await bot.send_message(store.owner_id, body, reply_markup=markup)
         except TelegramRetryAfter as exc:
@@ -121,12 +123,14 @@ async def send_pending(store: Store, bot: Bot, ready: asyncio.Event) -> None:
 
 
 @asynccontextmanager
-async def background(store: Store, http: httpx.AsyncClient, bot: Bot) -> AsyncIterator[None]:
+async def background(
+    store: Store, http: httpx.AsyncClient, bot: Bot, sources: tuple[Source, ...] = SOURCES
+) -> AsyncIterator[None]:
     await store.recover()
-    ready = asyncio.Event()
+    ready = store.ready
     async with asyncio.TaskGroup() as group:
         searches = [
-            group.create_task(poll_source(store, http, ready, source)) for source in SOURCES
+            group.create_task(poll_source(store, http, ready, source)) for source in sources
         ]
         sender = group.create_task(send_pending(store, bot, ready))
         try:
