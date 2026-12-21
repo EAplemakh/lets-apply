@@ -1,0 +1,6 @@
+# Only application code and dependency metadata belong in the build context.
+**
+!pyproject.toml
+!uv.lock
+!.python-version
+!lets_apply/**/*.py

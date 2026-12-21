@@ -1,0 +1,19 @@
+# Вымышленный профиль. Денежные ориентиры указаны за час в основных единицах.
+skills: [Python, SQL, PostgreSQL, ETL, asyncio]
+secondary: [Rust, gRPC]
+languages: [ru, en]
+searches: [part_time, one_off, startup]
+hours_min: 8
+hours_max: 12
+prefer_async: true
+max_calls: 1
+hourly: {USD: 35, RUB: 2000}
+blocked_domains: []
+blocked_aliases: []
+# Подтверждённый факт для конкретного навыка на языке объявления.
+# facts:
+#   - {skill: ETL, language: ru, text: "Настраивал повторный запуск импорта."}
+facts: []
+weights: {task: 30, schedule: 25, country: 10, payment: 10, budget: 15, freshness: 10}
+notify_fit: 65
+notify_check: 75
