@@ -5,13 +5,16 @@ export UV_CACHE_DIR := $(CURDIR)/.tools/cache
 export UV_PYTHON_INSTALL_DIR := $(CURDIR)/.tools/python
 endif
 
-.PHONY: sync run test lint typecheck check
+.PHONY: sync run demo test lint typecheck check
 
 sync:
 	$(UV) sync --locked
 
 run:
 	$(UV) run --locked python -m lets_apply
+
+demo:
+	$(UV) run --offline --locked python -m lets_apply.offline
 
 test:
 	$(UV) run --locked python -m pytest -q

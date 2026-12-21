@@ -1,26 +1,31 @@
 from datetime import UTC, datetime
 
-from aiogram import Dispatcher, F, Router
+from aiogram import Dispatcher, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject, CommandStart, Filter
+from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from .demo import SCENARIOS, example
-from .matching import assess
+from .demo import DEMO_COMMANDS, changed_rate, publications
 from .models import Outcome
 from .presentation import action_text, card
-from .profile import EXAMPLE, Profile, load_profile
+from .store import Item, Store
 
 HELP = (
     "Учебные карточки. Бот показывает текст только тебе.\n"
+    "/saved — закладки. «Скрыть» убирает заказ из закладок.\n"
     "/start — Worldwide, условия нужно уточнить\n"
-    "/demo ready — все условия подтверждены\n"
+    "/demo ready — все условия подтверждены, два источника\n"
+    "/demo rate — изменить ставку ready на 55 USD/ч\n"
+    "/demo role — другая роль той же компании\n"
+    "/demo similar — возможный дубль ready, сравни в «Подробнее»\n"
     "/demo ru — пример на русском\n"
     "/demo eu — только ЕС\n"
     "/demo paid — платный отклик\n"
     "/demo unknown — цена отклика неизвестна\n"
     "/demo fixed — фиксированная сумма без оценки часов"
 )
+STALE = "Карточка изменилась. Открой её заново через /saved или /demo."
 
 
 class OwnerPrivateChat(Filter):
@@ -38,79 +43,162 @@ class OwnerPrivateChat(Filter):
         )
 
 
+class Button(CallbackData, prefix="job"):
+    action: str
+    order_id: int
+    revision: int
+    expanded: bool
+    other_id: int = 0
+    other_revision: int = 0
+
+
 def keyboard(
-    scenario: str, outcome: Outcome, expanded: bool = False
+    item: Item, expanded: bool = False, other: Item | None = None
 ) -> InlineKeyboardMarkup | None:
-    if outcome == Outcome.HIDE:
+    def button(label: str, action: str, candidate: Item | None = None) -> InlineKeyboardButton:
+        data = Button(
+            action=action,
+            order_id=item.id,
+            revision=item.revision,
+            expanded=expanded,
+            other_id=candidate.id if candidate else 0,
+            other_revision=candidate.revision if candidate else 0,
+        )
+        return InlineKeyboardButton(text=label, callback_data=data.pack())
+
+    if item.state == "hidden":
+        return InlineKeyboardMarkup(inline_keyboard=[[button("Вернуть", "restore")]])
+    outcome = item.snapshot.result.outcome
+    if outcome == Outcome.HIDE and item.state != "saved":
         return None
-    buttons = []
-    if not expanded:
-        buttons.append(
-            InlineKeyboardButton(text="Подробнее", callback_data=f"demo:details:{scenario}")
+    rows = []
+    if outcome != Outcome.HIDE:
+        buttons = [] if expanded else [button("Подробнее", "details")]
+        if outcome == Outcome.FIT:
+            buttons.append(button("Черновик", "draft"))
+        else:
+            buttons.append(button("Уточнить условия", "ask"))
+        rows.append(buttons)
+        rows.append(
+            [
+                InlineKeyboardButton(text=f"Источник {name}", url=url)
+                for name, url in item.snapshot.links
+            ]
         )
-    if outcome == Outcome.FIT:
-        buttons.append(
-            InlineKeyboardButton(text="Черновик", callback_data=f"demo:draft:{scenario}")
-        )
-    else:
-        buttons.append(
-            InlineKeyboardButton(text="Уточнить условия", callback_data=f"demo:ask:{scenario}")
-        )
-    return InlineKeyboardMarkup(inline_keyboard=[buttons])
+    bookmark = (
+        button("Убрать из закладок", "remove")
+        if item.state == "saved"
+        else button("Сохранить", "save")
+    )
+    rows.append([bookmark, button("Скрыть", "hide")])
+    if expanded and other:
+        rows.append([button(f"Объединить с №{other.id}", "merge", other)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def start(message: Message, command: CommandObject, profile: Profile) -> None:
+def render(item: Item, expanded: bool = False, other: Item | None = None) -> str:
+    if item.state == "hidden":
+        return f"Скрыто · {item.snapshot.job.title}"
+    body = card(
+        item.snapshot.job, item.snapshot.result, details=expanded, links=item.snapshot.links
+    )
+    if item.state == "saved":
+        body += "\nВ закладках · /saved"
+    if other:
+        job = other.snapshot.job
+        body += f"\n\nТекущая публикация №{item.id}\n{item.snapshot.job.text}"
+        body += f"\n\nВозможный дубль №{other.id} · {job.company} · {job.title}"
+        body += f"\n{job.text}\n" + "\n".join(url for _, url in other.snapshot.links)
+    return body
+
+
+async def start(message: Message, command: CommandObject, store: Store) -> None:
     scenario = "worldwide" if command.command == "start" else command.args
-    if scenario not in SCENARIOS:
+    if command.command == "help" or not scenario or scenario not in DEMO_COMMANDS:
         await message.answer(HELP)
         return
     now = datetime.now(UTC)
-    job = example(scenario, now)
-    result = assess(job, profile, now)
-    await message.answer(card(job, result), reply_markup=keyboard(scenario, result.outcome))
+    name = "ready" if scenario == "rate" else scenario
+    item = await store.find("A", name, now)
+    if not item:
+        (item,) = await store.ingest(publications(name, now), now)
+    if scenario == "rate":
+        (item,) = await store.ingest([changed_rate(item.snapshot.job.discovered_at, now)], now)
+    await message.answer(render(item), reply_markup=keyboard(item))
 
 
-async def handle_button(query: CallbackQuery, profile: Profile) -> None:
+async def saved(message: Message, store: Store) -> None:
+    items = await store.saved(datetime.now(UTC))
+    if not items:
+        await message.answer("Закладок пока нет. Открой /start и нажми «Сохранить».")
+    for item in items:
+        await message.answer(render(item), reply_markup=keyboard(item))
+
+
+def contains_button(markup: InlineKeyboardMarkup | None, data: str | None) -> bool:
+    return bool(
+        markup and any(b.callback_data == data for row in markup.inline_keyboard for b in row)
+    )
+
+
+async def handle_button(query: CallbackQuery, callback_data: Button, store: Store) -> None:
     if not isinstance(query.message, Message):
         return
-    _, action, scenario = (query.data or "").split(":", 2)
-    if scenario not in SCENARIOS:
-        await query.answer("Открой новый пример через /start")
+    if not contains_button(query.message.reply_markup, query.data):
+        await query.answer("Действие недоступно")
         return
     now = datetime.now(UTC)
-    job = example(scenario, now)
-    result = assess(job, profile, now)
-    markup = keyboard(scenario, result.outcome)
-    for buttons in (query.message.reply_markup, markup):
-        if not buttons or not any(
-            b.callback_data == query.data for row in buttons.inline_keyboard for b in row
-        ):
-            await query.answer("Действие недоступно")
-            return
+    data = callback_data
+    item = await store.get(data.order_id, now)
+    if not item or item.revision != data.revision:
+        await query.answer(STALE)
+        return
+    other = await store.suggestion(item, now) if data.action == "merge" else None
+    if not contains_button(keyboard(item, data.expanded, other), query.data):
+        await query.answer("Действие недоступно")
+        return
+
+    if data.action in ("ask", "draft"):
+        await query.answer()
+        body = action_text(item.snapshot.job, item.snapshot.result, store.profile)
+        await query.message.answer(body, parse_mode="HTML")
+        return
+
+    if data.action == "merge" and other:
+        item = await store.merge(item, other, now)
+    elif data.action == "save":
+        item = await store.mark(item, "saved")
+    elif data.action == "hide":
+        item = await store.mark(item, "hidden")
+    elif data.action in ("restore", "remove"):
+        item = await store.mark(item, "new")
+    if item is None:
+        await query.answer(STALE)
+        return
+
+    expanded = (data.expanded or data.action == "details") and item.state != "hidden"
+    other = await store.suggestion(item, now) if expanded else None
     await query.answer()
-    if action == "details":
-        await query.message.edit_text(
-            card(job, result, details=True),
-            reply_markup=keyboard(scenario, result.outcome, expanded=True),
-        )
-    else:
-        await query.message.answer(action_text(job, result, profile), parse_mode="HTML")
+    await query.message.edit_text(
+        render(item, expanded, other), reply_markup=keyboard(item, expanded, other)
+    )
 
 
 async def old_button(query: CallbackQuery) -> None:
-    await query.answer("Карточка обновилась. Отправь /start")
+    await query.answer("Действие недоступно")
 
 
-def create_dispatcher(owner_id: int, profile: Profile | None = None) -> Dispatcher:
+def create_dispatcher(store: Store) -> Dispatcher:
     router = Router(name="demo")
-    owner = OwnerPrivateChat(owner_id)
+    owner = OwnerPrivateChat(store.owner_id)
     router.message.filter(owner)
     router.callback_query.filter(owner)
     router.message.register(start, CommandStart())
     router.message.register(start, Command("demo", "help"))
-    router.callback_query.register(handle_button, F.data.regexp(r"^demo:\w+:"))
-    router.callback_query.register(old_button, F.data == "demo:details")
+    router.message.register(saved, Command("saved"))
+    router.callback_query.register(handle_button, Button.filter())
+    router.callback_query.register(old_button)
 
-    dispatcher = Dispatcher(profile=profile or load_profile(EXAMPLE))
+    dispatcher = Dispatcher(store=store)
     dispatcher.include_router(router)
     return dispatcher

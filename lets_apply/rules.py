@@ -143,6 +143,10 @@ def condition(job: Job, rules: dict[Status, str], fields: tuple[Condition, ...])
             if re.search(pattern, normalize(phrase)):
                 observations.append(Condition(status, (job.evidence(phrase.strip()),)))
                 break
+    return combine_conditions(observations)
+
+
+def combine_conditions(observations: list[Condition]) -> Condition:
     known = [item for item in observations if item.status != Status.UNKNOWN]
     statuses = {item.status for item in known}
     status = Status.CONFLICT if len(statuses) > 1 else next(iter(statuses), Status.UNKNOWN)

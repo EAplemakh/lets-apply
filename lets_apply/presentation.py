@@ -78,8 +78,15 @@ def clarification(job: Job, result: Assessment) -> str:
     return " ".join(questions)
 
 
-def card(job: Job, result: Assessment, details: bool = False) -> str:
+def card(
+    job: Job,
+    result: Assessment,
+    details: bool = False,
+    links: tuple[tuple[str, str], ...] = (),
+) -> str:
     lines = ["Вымышленный заказ · " + job.title]
+    if job.company:
+        lines.append(job.company)
     if result.outcome == Outcome.HIDE:
         return "\n".join([*lines, "Скрыть · без рейтинга", *result.reasons])
     lines.append(f"{result.outcome} · {result.score}/100")
@@ -99,6 +106,9 @@ def card(job: Job, result: Assessment, details: bool = False) -> str:
             lines.append(f"{part.name} {part.points_twice / 2:g}/{part.weight} — {part.reason}")
         for route in result.routes:
             label = "Отклик" if route == result.selected else "Другой путь"
+            sources = [name for name, url in links if url == route.evidence.url]
+            if sources:
+                label += " · " + ", ".join(sources)
             restriction = "" if route.permitted else ", запрещён источником"
             lines.append(f"{label} — {route.cost}{restriction} («{route.evidence.quote}»)")
         if not result.notify:

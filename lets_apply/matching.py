@@ -69,17 +69,31 @@ def explain_condition(label: str, item: Condition) -> str:
     return f"{reason} («{quotes}»)" if quotes else reason
 
 
-def assess(job: Job, profile: Profile, now: datetime) -> Assessment:
-    text = rules.normalize(f"{job.title}\n{job.text}")
+def assess(
+    job: Job, profile: Profile, now: datetime, *, publications: tuple[Job, ...] = ()
+) -> Assessment:
+    sources = publications or (job,)
+    texts = [rules.normalize(f"{item.title}\n{item.text}") for item in sources]
+    text = "\n".join(texts)
     task, phrase = rules.find_task(text)
     primary = tuple(term for term in profile.skills if rules.contains(text, term))
     skills = primary + tuple(term for term in profile.secondary if rules.contains(text, term))
-    country = rules.condition(job, rules.COUNTRY, job.country)
-    payment = rules.condition(job, rules.PAYMENT, job.payment)
-    routes = job.routes or (rules.contact(job),)
+    country = rules.combine_conditions(
+        [rules.condition(item, rules.COUNTRY, item.country) for item in sources]
+    )
+    payment = rules.combine_conditions(
+        [rules.condition(item, rules.PAYMENT, item.payment) for item in sources]
+    )
+    routes = tuple(route for item in sources for route in (item.routes or (rules.contact(item),)))
     selected = rules.choose_route(routes)
 
-    blocked = rules.exclusions(job, profile, text)
+    blocked = list(
+        dict.fromkeys(
+            reason
+            for item, body in zip(sources, texts, strict=True)
+            for reason in rules.exclusions(item, profile, body)
+        )
+    )
     if not task and not skills:
         blocked.append("Нет совпадения по задаче или стеку")
     unknown = []
