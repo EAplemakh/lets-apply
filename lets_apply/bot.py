@@ -7,14 +7,16 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from .demo import DEMO_COMMANDS, changed_rate, publications
+from .himalayas import SOURCE
 from .models import Outcome
 from .presentation import action_text, card
 from .store import Item, Store
 
 HELP = (
-    "Учебные карточки. Бот показывает текст только тебе.\n"
+    "Бот ищет заказы на Himalayas. Отклики отправляешь только ты.\n"
     "/saved — закладки. «Скрыть» убирает заказ из закладок.\n"
-    "/start — Worldwide, условия нужно уточнить\n"
+    "/start — подборка после первого обхода Himalayas\n"
+    "/demo worldwide — пример, условия нужно уточнить\n"
     "/demo ready — все условия подтверждены, два источника\n"
     "/demo rate — изменить ставку ready на 55 USD/ч\n"
     "/demo role — другая роль той же компании\n"
@@ -25,7 +27,7 @@ HELP = (
     "/demo unknown — цена отклика неизвестна\n"
     "/demo fixed — фиксированная сумма без оценки часов"
 )
-STALE = "Карточка изменилась. Открой её заново через /saved или /demo."
+STALE = "Карточка изменилась. Открой её заново через /start, /saved или /demo."
 
 
 class OwnerPrivateChat(Filter):
@@ -66,12 +68,14 @@ def keyboard(
         )
         return InlineKeyboardButton(text=label, callback_data=data.pack())
 
+    if not item.snapshot.links:
+        return None
     if item.state == "hidden":
         return InlineKeyboardMarkup(inline_keyboard=[[button("Вернуть", "restore")]])
     outcome = item.snapshot.result.outcome
     if outcome == Outcome.HIDE and item.state != "saved":
         return None
-    rows = []
+    rows: list[list[InlineKeyboardButton]] = []
     if outcome != Outcome.HIDE:
         buttons = [] if expanded else [button("Подробнее", "details")]
         if outcome == Outcome.FIT:
@@ -85,6 +89,8 @@ def keyboard(
                 for name, url in item.snapshot.links
             ]
         )
+        if url := item.snapshot.job.application_url:
+            rows.append([InlineKeyboardButton(text="Открыть форму на Himalayas", url=url)])
     bookmark = (
         button("Убрать из закладок", "remove")
         if item.state == "saved"
@@ -97,6 +103,8 @@ def keyboard(
 
 
 def render(item: Item, expanded: bool = False, other: Item | None = None) -> str:
+    if not item.snapshot.links:
+        return "Публикация закрыта"
     if item.state == "hidden":
         return f"Скрыто · {item.snapshot.job.title}"
     body = card(
@@ -106,13 +114,47 @@ def render(item: Item, expanded: bool = False, other: Item | None = None) -> str
         body += "\nВ закладках · /saved"
     if other:
         job = other.snapshot.job
-        body += f"\n\nТекущая публикация №{item.id}\n{item.snapshot.job.text}"
+        body += f"\n\nТекущая публикация №{item.id}\n{item.snapshot.job.text[:800]}"
         body += f"\n\nВозможный дубль №{other.id} · {job.company} · {job.title}"
-        body += f"\n{job.text}\n" + "\n".join(url for _, url in other.snapshot.links)
-    return body
+        body += f"\n{job.text[:800]}\n" + "\n".join(url for _, url in other.snapshot.links)
+    return body if len(body) <= 4000 else body[:3999] + "…"
+
+
+async def overview(message: Message, items: list[Item], error: bool) -> None:
+    lines = ["Himalayas · последние находки"]
+    if error:
+        lines.append("Последний обход не удался. Бот повторит попытку автоматически.")
+    if not items and not error:
+        lines.append("Совпадений пока нет. Поиск продолжится автоматически.")
+    rows: list[list[InlineKeyboardButton]] = []
+    for outcome in (Outcome.FIT, Outcome.CHECK):
+        group = [i for i in items if i.snapshot.result.outcome == outcome]
+        if not group:
+            continue
+        lines.append(f"\n{outcome} · {len(group)}")
+        for item in group:
+            result = item.snapshot.result
+            index = len(rows) + 1
+            lines.append(f"{index}. {result.score}/100 · {item.snapshot.job.title[:100]}")
+            if result.reasons:
+                lines.append(" · ".join(result.reasons)[:230])
+            data = Button(action="open", order_id=item.id, revision=item.revision, expanded=False)
+            rows.append(
+                [InlineKeyboardButton(text=f"{index}. Открыть карточку", callback_data=data.pack())]
+            )
+    lines.append("\n/saved — закладки · /help — команды и примеры")
+    rows.append([InlineKeyboardButton(text="Источник Himalayas", url="https://himalayas.app")])
+    await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
 async def start(message: Message, command: CommandObject, store: Store) -> None:
+    if command.command == "start":
+        state = await store.source_state(SOURCE)
+        if state:
+            await overview(
+                message, await store.recent(SOURCE, datetime.now(UTC)), bool(state.error)
+            )
+            return
     scenario = "worldwide" if command.command == "start" else command.args
     if command.command == "help" or not scenario or scenario not in DEMO_COMMANDS:
         await message.answer(HELP)
@@ -153,6 +195,14 @@ async def handle_button(query: CallbackQuery, callback_data: Button, store: Stor
     if not item or item.revision != data.revision:
         await query.answer(STALE)
         return
+    if (
+        data.action == "open"
+        and item.state != "hidden"
+        and item.snapshot.result.outcome != Outcome.HIDE
+    ):
+        await query.answer()
+        await query.message.answer(render(item), reply_markup=keyboard(item))
+        return
     other = await store.suggestion(item, now) if data.action == "merge" else None
     if not contains_button(keyboard(item, data.expanded, other), query.data):
         await query.answer("Действие недоступно")
@@ -189,7 +239,7 @@ async def old_button(query: CallbackQuery) -> None:
 
 
 def create_dispatcher(store: Store) -> Dispatcher:
-    router = Router(name="demo")
+    router = Router(name="orders")
     owner = OwnerPrivateChat(store.owner_id)
     router.message.filter(owner)
     router.callback_query.filter(owner)

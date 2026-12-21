@@ -1,16 +1,25 @@
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Literal
 
 from pydantic import TypeAdapter
 from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .collection import Posting, Snapshot, key, possible_duplicate, same_order, summarize, url_key
-from .database import Order, Publication
-from .models import Job
+from .collection import (
+    Batch,
+    Posting,
+    Snapshot,
+    key,
+    possible_duplicate,
+    same_order,
+    summarize,
+    url_key,
+)
+from .database import Notice, Order, Publication, SourceState
+from .models import Job, Outcome
 from .profile import Profile
 
 JOB = TypeAdapter(Job)
@@ -26,7 +35,22 @@ class Item:
 
 
 def posting(row: Publication) -> Posting:
-    return Posting(row.source, row.external_id, JOB.validate_json(row.payload))
+    expires = datetime.fromtimestamp(row.expires_at, UTC) if row.expires_at is not None else None
+    return Posting(row.source, row.external_id, JOB.validate_json(row.payload), expires)
+
+
+def content(job: Job) -> object:
+    # Re-observing identical evidence does not change the listing or invalidate buttons.
+    evidence = {"__all__": {"evidence": {"__all__": {"observed_at"}}}}
+    return JOB.dump_python(
+        job,
+        exclude={
+            "discovered_at": True,
+            "country": evidence,
+            "payment": evidence,
+            "routes": {"__all__": {"evidence": {"observed_at"}}},
+        },
+    )
 
 
 class Store:
@@ -88,6 +112,7 @@ class Store:
         if not item.source.strip() or not item.external_id.strip() or not key(job.title):
             raise ValueError("Нужны источник, внешний ID и роль")
         row = await session.get(Publication, (self.owner_id, item.source, item.external_id))
+        previous = None
         if row is None:
             row = Publication(
                 owner_id=self.owner_id,
@@ -98,11 +123,16 @@ class Store:
             )
             session.add(row)
         else:
+            # A cached search page cannot revive a confirmed closure.
+            if row.expires_at == 0:
+                return row.order_id
             previous = posting(row).job
             if previous.updated_at and (not job.updated_at or job.updated_at < previous.updated_at):
                 return row.order_id
-            if replace(job, discovered_at=previous.discovered_at) == previous:
-                return row.order_id
+        row.expires_at = int(item.expires_at.timestamp()) if item.expires_at else None
+        row.checked_at = int(job.discovered_at.timestamp())
+        if previous and content(job) == content(previous):
+            return row.order_id
         row.url_key = url_key(job.url)
         row.company_key = key(job.company)
         row.role_key = key(job.title)
@@ -118,12 +148,22 @@ class Store:
                 .order_by(Publication.source, Publication.external_id)
             )
         ).all()
+        active = [r for r in rows if r.expires_at is None or r.expires_at > now.timestamp()]
         snapshot = summarize(
-            [posting(row) for row in rows],
+            [posting(row) for row in active or rows],
             min(datetime.fromisoformat(row.first_seen) for row in rows),
             self.profile,
             now,
         )
+        if not active:
+            result = replace(
+                snapshot.result,
+                outcome=Outcome.HIDE,
+                notify=False,
+                parts=(),
+                reasons=("Публикация закрыта",),
+            )
+            snapshot = replace(snapshot, result=result, links=())
         data = SNAPSHOT.dump_json(snapshot).decode()
         if data != order.snapshot:
             order.snapshot = data
@@ -139,6 +179,122 @@ class Store:
                 assert order is not None
                 items.append(await self._refresh(session, order, now))
             return items
+
+    async def source_state(self, source: str) -> SourceState | None:
+        async with self.sessions() as session:
+            return await session.get(SourceState, (self.owner_id, source))
+
+    async def failed(self, source: str, now: datetime, error: str, delay: int) -> None:
+        async with self._transaction() as session:
+            state = await session.get(SourceState, (self.owner_id, source))
+            if not state:
+                state = SourceState(owner_id=self.owner_id, source=source, failures=0)
+                session.add(state)
+            state.attempt = int(now.timestamp())
+            state.error = error
+            state.failures += 1
+            state.due = state.attempt + max(delay, min(3600, 60 * 2 ** min(state.failures - 1, 6)))
+
+    async def recheck(self, source: str, now: datetime) -> tuple[str, ...]:
+        """Rotate through older live listings, with a small per-run request budget."""
+        async with self.sessions() as session:
+            return tuple(
+                await session.scalars(
+                    select(Publication.external_id)
+                    .join(Order)
+                    .where(
+                        Publication.owner_id == self.owner_id,
+                        Publication.source == source,
+                        Publication.expires_at > now.timestamp(),
+                        Publication.checked_at <= now.timestamp() - 86400,
+                        Order.state != "hidden",
+                    )
+                    .order_by((Order.state == "saved").desc(), Publication.checked_at)
+                    .limit(2)
+                )
+            )
+
+    async def complete_search(self, source: str, batch: Batch, now: datetime) -> None:
+        stamp = int(now.timestamp())
+        async with self._transaction() as session:
+            state = await session.get(SourceState, (self.owner_id, source))
+            if not state:
+                state = SourceState(owner_id=self.owner_id, source=source)
+                session.add(state)
+            initial = state.success is None
+            state.attempt = state.success = stamp
+            state.due = stamp + 3600
+            state.failures = 0
+            state.error = None
+            state.pages = batch.pages
+            state.received = len(batch.postings)
+            state.duplicates = batch.duplicates
+            ids = dict.fromkeys([await self._upsert(session, p) for p in batch.postings])
+            for external_id in batch.closed:
+                row = await session.get(Publication, (self.owner_id, source, external_id))
+                if row:
+                    row.expires_at = 0
+                    ids[row.order_id] = None
+            for order_id in ids:
+                order = await self._order(session, order_id)
+                assert order is not None
+                previous = SNAPSHOT.validate_json(order.snapshot) if order.snapshot else None
+                item = await self._refresh(session, order, now)
+                # Search exposes only update dates, so no first-run listing is
+                # reliably known to have been published in the last 24 hours.
+                if item.state == "hidden" or initial:
+                    continue
+                notice = await session.get(Notice, (self.owner_id, order_id))
+                if (
+                    not notice
+                    and item.snapshot.result.notify
+                    and (not previous or not previous.result.notify)
+                ):
+                    session.add(Notice(owner_id=self.owner_id, order_id=order_id, due=stamp))
+                elif notice and notice.status == "sent" and previous != item.snapshot:
+                    notice.status = "pending"
+                    notice.due = stamp
+
+    async def expire(self, now: datetime) -> None:
+        async with self._transaction() as session:
+            rows = await session.scalars(
+                select(Publication).where(
+                    Publication.owner_id == self.owner_id,
+                    Publication.expires_at > 0,
+                    Publication.expires_at <= now.timestamp(),
+                )
+            )
+            ids = set()
+            for row in rows:
+                ids.add(row.order_id)
+                row.expires_at = 0
+            for order_id in ids:
+                order = await self._order(session, order_id)
+                assert order is not None
+                await self._refresh(session, order, now)
+                notice = await session.get(Notice, (self.owner_id, order_id))
+                if notice and notice.status == "sent":
+                    notice.status = "pending"
+                    notice.due = int(now.timestamp())
+
+    async def recent(self, source: str, now: datetime) -> list[Item]:
+        async with self._transaction() as session:
+            orders = await session.scalars(
+                select(Order)
+                .join(Publication)
+                .where(
+                    Order.owner_id == self.owner_id,
+                    Order.state != "hidden",
+                    Publication.source == source,
+                    Publication.expires_at > now.timestamp(),
+                )
+                .distinct()
+                .order_by(Order.id.desc())
+                .limit(120)
+            )
+            items = [await self._refresh(session, order, now) for order in orders]
+            visible = [i for i in items if i.snapshot.result.outcome != Outcome.HIDE]
+            return sorted(visible, key=lambda i: i.snapshot.result.score or 0, reverse=True)[:7]
 
     async def get(self, order_id: int, now: datetime) -> Item | None:
         async with self._transaction() as session:
@@ -157,7 +313,8 @@ class Store:
                 .where(Order.owner_id == self.owner_id, Order.state == "saved")
                 .order_by(Order.id.desc())
             )
-            return [await self._refresh(session, order, now) for order in rows]
+            items = [await self._refresh(session, order, now) for order in rows]
+            return [item for item in items if item.snapshot.links]
 
     async def mark(self, item: Item, state: Literal["saved", "hidden", "new"]) -> Item | None:
         async with self._transaction() as session:
@@ -188,7 +345,7 @@ class Store:
             )
             for order in rows:
                 other = await self._refresh(session, order, now)
-                if possible_duplicate(job, other.snapshot.job):
+                if other.snapshot.links and possible_duplicate(job, other.snapshot.job):
                     return other
         return None
 
@@ -213,3 +370,52 @@ class Store:
                 target.state = "saved"
             await session.delete(source)
             return await self._refresh(session, target, now)
+
+    async def recover(self) -> None:
+        async with self._transaction() as session:
+            await session.execute(
+                update(Notice)
+                .where(
+                    Notice.owner_id == self.owner_id,
+                    Notice.status == "sending",
+                )
+                .values(status="unknown")
+            )
+
+    async def claim(self, now: datetime) -> tuple[Item, int | None] | None:
+        async with self._transaction() as session:
+            pending = await session.scalars(
+                select(Notice)
+                .where(
+                    Notice.owner_id == self.owner_id,
+                    Notice.status == "pending",
+                    Notice.due <= now.timestamp(),
+                )
+                .order_by(Notice.due, Notice.order_id)
+            )
+            for notice in pending:
+                order = await self._order(session, notice.order_id)
+                assert order is not None
+                item = await self._refresh(session, order, now)
+                if item.state == "hidden" or (
+                    notice.message_id is None and not item.snapshot.result.notify
+                ):
+                    notice.status = "skipped"
+                    continue
+                notice.status = "sending"
+                return item, notice.message_id
+        return None
+
+    async def finish(
+        self, order_id: int, status: str, message_id: int | None, due: datetime
+    ) -> None:
+        async with self._transaction() as session:
+            await session.execute(
+                update(Notice)
+                .where(
+                    Notice.owner_id == self.owner_id,
+                    Notice.order_id == order_id,
+                    Notice.status == "sending",
+                )
+                .values(status=status, message_id=message_id, due=int(due.timestamp()))
+            )

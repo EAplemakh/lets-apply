@@ -40,6 +40,38 @@ class Publication(Base):
     role_key: Mapped[str]
     first_seen: Mapped[str]
     payload: Mapped[str]
+    expires_at: Mapped[int | None]
+    checked_at: Mapped[int | None]
+
+
+class SourceState(Base):
+    __tablename__ = "sources"
+
+    owner_id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(primary_key=True)
+    attempt: Mapped[int]
+    success: Mapped[int | None]
+    due: Mapped[int]
+    failures: Mapped[int] = mapped_column(default=0)
+    error: Mapped[str | None]
+    pages: Mapped[int] = mapped_column(default=0)
+    received: Mapped[int] = mapped_column(default=0)
+    duplicates: Mapped[int] = mapped_column(default=0)
+
+
+class Notice(Base):
+    __tablename__ = "outbox"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["owner_id", "order_id"], ["orders.owner_id", "orders.id"], ondelete="CASCADE"
+        ),
+    )
+
+    owner_id: Mapped[int] = mapped_column(primary_key=True)
+    order_id: Mapped[int] = mapped_column(primary_key=True)
+    status: Mapped[str] = mapped_column(default="pending")
+    due: Mapped[int]
+    message_id: Mapped[int | None]
 
 
 def migrate(connection: Connection) -> None:

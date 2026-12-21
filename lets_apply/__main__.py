@@ -2,13 +2,16 @@ import asyncio
 from pathlib import Path
 
 from aiogram import Bot
+from aiogram.client.default import DefaultBotProperties
 from aiogram.utils.token import TokenValidationError
 from pydantic import PositiveInt, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .bot import create_dispatcher
 from .database import open_database
+from .http import client
 from .profile import load_profile
+from .search import background
 from .store import Store
 
 
@@ -26,7 +29,10 @@ async def main() -> None:
         raise SystemExit(str(exc)) from None
     try:
         settings = Settings()
-        bot = Bot(token=settings.bot_token.get_secret_value())
+        bot = Bot(
+            token=settings.bot_token.get_secret_value(),
+            default=DefaultBotProperties(link_preview_is_disabled=True),
+        )
     except (ValidationError, TokenValidationError):
         raise SystemExit(
             "Проверь BOT_TOKEN и OWNER_ID в .env или окружении. "
@@ -36,12 +42,14 @@ async def main() -> None:
     if bot.id == settings.owner_id:
         raise SystemExit("В OWNER_ID нужен ID личного аккаунта, указан ID бота.")
     async with open_database(Path("data/lets_apply.sqlite")) as sessions:
-        dispatcher = create_dispatcher(Store(sessions, settings.owner_id, profile))
+        store = Store(sessions, settings.owner_id, profile)
+        dispatcher = create_dispatcher(store)
         print(
             "Запускаю polling. Отправь /start боту в личном чате. Для остановки нажми Ctrl+C.",
             flush=True,
         )
-        await dispatcher.start_polling(bot)
+        async with bot, client() as http, background(store, http, bot):
+            await dispatcher.start_polling(bot, close_bot_session=False)
 
 
 if __name__ == "__main__":

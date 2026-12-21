@@ -87,6 +87,7 @@ class Job:
     routes: tuple[Route, ...] = ()
     country: tuple[Condition, ...] = ()
     payment: tuple[Condition, ...] = ()
+    application_url: str | None = None
 
     def evidence(self, quote: str) -> Evidence:
         return Evidence(quote, self.url, self.discovered_at)

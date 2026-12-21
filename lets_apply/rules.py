@@ -19,7 +19,7 @@ def contains(text: str, term: str) -> bool:
 TASKS = {
     "etl": r"\betl\b|data (?:migration|import)|перенос\w* данн|миграци\w* данн|загрузк\w* данн",
     "sql": (
-        r"slow (?:sql|queries|query)|query optimiz\w*|"
+        r"slow (?:sql|queries|query)|sql tuning|query optimiz\w*|"
         r"медленн\w* (?:sql|запрос\w*)|оптимизац\w* запрос\w*"
     ),
     "api": r"(?:fix|extend|build|integrate) (?:an? |the )?api|(?:доработ|интеграц|разработ)\w* api",

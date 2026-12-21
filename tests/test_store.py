@@ -52,7 +52,7 @@ async def test_restart_replay_rate_and_history(tmp_path):
         async with db() as session:
             assert await session.scalar(text("PRAGMA journal_mode")) == "wal"
             assert await session.scalar(text("PRAGMA foreign_keys")) == 1
-            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0001"
+            assert await session.scalar(text("SELECT version_num FROM alembic_version")) == "0002"
             assert await session.scalar(select(func.count()).select_from(Publication)) == 3
             assert await session.scalar(select(func.count()).select_from(Order)) == 2
             order = await session.get(Order, saved.id)

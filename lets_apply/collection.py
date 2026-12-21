@@ -16,6 +16,7 @@ class Posting:
     source: str
     external_id: str
     job: Job
+    expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,7 @@ def summarize(
     job = replace(
         latest,
         discovered_at=first_seen,
+        application_url=next((j.application_url for j in jobs if j.application_url), None),
         published_at=min((j.published_at for j in jobs if j.published_at), default=None),
         budget=next((j.budget for j in jobs if j.budget is not None), None),
         hours=next((j.hours for j in jobs if j.hours is not None), None),
@@ -96,3 +98,11 @@ def summarize(
     )
     result = assess(job, profile, now, publications=jobs)
     return Snapshot(job, result, tuple((p.source, p.job.url) for p in postings))
+
+
+@dataclass(frozen=True)
+class Batch:
+    postings: list[Posting]
+    closed: tuple[str, ...] = ()
+    pages: int = 0
+    duplicates: int = 0

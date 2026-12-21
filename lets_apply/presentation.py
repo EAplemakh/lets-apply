@@ -84,20 +84,30 @@ def card(
     details: bool = False,
     links: tuple[tuple[str, str], ...] = (),
 ) -> str:
-    lines = ["Вымышленный заказ · " + job.title]
+    sources = list(dict.fromkeys(name for name, _ in links))
+    demo = all(name in ("A", "B") for name in sources) and not job.application_url
+    lines = ["Вымышленный заказ · " + job.title] if demo else [job.title]
     if job.company:
         lines.append(job.company)
     if result.outcome == Outcome.HIDE:
         return "\n".join([*lines, "Скрыть · без рейтинга", *result.reasons])
-    lines.append(f"{result.outcome} · {result.score}/100")
+    heading = f"{result.outcome} · {result.score}/100"
+    if demo:
+        lines.append(heading)
+    else:
+        label = " · ".join(sources) or "Himalayas"
+        lines.insert(0, f"{label} · {heading}")
     terms = [result.parts[0].reason]
     if job.hours is not None:
         terms.append(f"{job.hours} ч/нед.")
     if job.budget:
-        terms.append(format_money(job.budget))
+        terms.append(("от " if job.application_url else "") + format_money(job.budget))
     lines.append(" · ".join(terms))
     lines.extend(result.reasons)
-    lines.append("Другие примеры — /help")
+    if demo:
+        lines.append("Другие примеры — /help")
+    elif job.published_at is None:
+        lines.append("Дата публикации неизвестна")
     if details:
         lines.append(
             "\nПочему подходит" if result.outcome == Outcome.FIT else "\nПочему такой балл"
