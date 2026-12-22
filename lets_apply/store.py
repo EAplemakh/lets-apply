@@ -1,18 +1,17 @@
 import asyncio
 import json
 from collections import Counter
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 from pydantic import TypeAdapter
 from sqlalchemy import Select, and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .applications import INPUT, Action, Deal
+from .applications import INPUT, MSK, Action, Deal, Step, parse_step, suggested
 from .collection import (
     Batch,
     Posting,
@@ -30,6 +29,7 @@ from .database import (
     Order,
     Paused,
     Publication,
+    SourceErrorEvent,
     SourceState,
 )
 from .models import Job, Outcome
@@ -45,6 +45,13 @@ class Item:
     revision: int
     state: str
     snapshot: Snapshot
+
+
+@dataclass(frozen=True)
+class Delivery:
+    notice: Notice
+    items: list[Item]
+    event: ApplicationEvent | None = None
 
 
 def posting(row: Publication) -> Posting:
@@ -73,10 +80,19 @@ def content(job: Job) -> object:
     )
 
 
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 class Store:
     def __init__(
-        self, sessions: async_sessionmaker[AsyncSession], owner_id: int, profile: Profile
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        owner_id: int,
+        profile: Profile,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
+        self.clock = clock
         self.sessions = sessions
         self.owner_id = owner_id
         self.profile = profile
@@ -221,6 +237,11 @@ class Store:
                 state = SourceState(owner_id=self.owner_id, source=source, failures=0)
                 session.add(state)
             state.attempt = int(now.timestamp())
+            session.add(
+                SourceErrorEvent(
+                    owner_id=self.owner_id, source=source, created=state.attempt, partial=False
+                )
+            )
             state.error = error
             state.failures += 1
             state.due = state.attempt + max(delay, min(3600, 60 * 2 ** min(state.failures - 1, 6)))
@@ -279,6 +300,12 @@ class Store:
             state.attempt = stamp
             if not batch.errors:
                 state.success = stamp
+            else:
+                session.add(
+                    SourceErrorEvent(
+                        owner_id=self.owner_id, source=source, created=stamp, partial=True
+                    )
+                )
             state.due = stamp + interval
             state.failures = 0
             state.error = None
@@ -334,20 +361,36 @@ class Store:
                     if result.notify and date and now - timedelta(days=1) <= date <= now:
                         digest.append((result.score, order_id))
                     continue
-                notice = await session.get(Notice, (self.owner_id, order_id))
+                notice = await session.get(Notice, (self.owner_id, "card", str(order_id)))
                 if (
                     not initial
                     and not notice
                     and result.notify
                     and (not previous or not previous.result.notify)
                 ):
-                    session.add(Notice(owner_id=self.owner_id, order_id=order_id, due=stamp))
+                    session.add(
+                        Notice(
+                            owner_id=self.owner_id,
+                            kind="card",
+                            key=str(order_id),
+                            order_id=order_id,
+                            due=stamp,
+                        )
+                    )
                 elif notice and notice.status == "sent" and previous != item.snapshot:
                     notice.status = "pending"
                     notice.due = stamp
             if digest and not (batch.errors and batch.cursor is None):
                 ids_to_send = [i for _, i in sorted(digest, reverse=True)[:7]]
-                state.digest = json.dumps({"orders": ids_to_send, "due": stamp})
+                session.add(
+                    Notice(
+                        owner_id=self.owner_id,
+                        kind="digest",
+                        key=source,
+                        orders=ids_to_send,
+                        due=stamp,
+                    )
+                )
             state.reasons = json.dumps(dict(rejected.most_common()), ensure_ascii=False)
 
     async def paused(self) -> bool:
@@ -363,42 +406,6 @@ class Store:
                 await session.delete(current)
         if not paused:
             self.ready.set()
-
-    async def take_digest(self, now: datetime) -> tuple[str, list[Item]] | None:
-        async with self._transaction() as session:
-            if await session.get(Paused, self.owner_id):
-                return None
-            states = await session.scalars(
-                select(SourceState).where(
-                    SourceState.owner_id == self.owner_id, SourceState.digest.is_not(None)
-                )
-            )
-            for state in states:
-                assert state.digest
-                pending = json.loads(state.digest)
-                if pending["due"] > now.timestamp():
-                    continue
-                # A lost Telegram response must not replay a digest.
-                state.digest = None
-                items = []
-                for order_id in pending["orders"]:
-                    order = await self._order(session, order_id)
-                    if order and order.state != "hidden":
-                        item = await self._refresh(session, order, now)
-                        # Freshness was checked when queued. A pause can last days.
-                        if item.snapshot.result.outcome != Outcome.HIDE:
-                            items.append(item)
-                if items:
-                    return state.source, items
-            return None
-
-    async def retry_digest(self, source: str, items: list[Item], due: datetime) -> None:
-        async with self._transaction() as session:
-            state = await session.get(SourceState, (self.owner_id, source))
-            assert state
-            state.digest = json.dumps(
-                {"orders": [i.id for i in items], "due": int(due.timestamp())}
-            )
 
     async def expire(self, now: datetime) -> None:
         async with self._transaction() as session:
@@ -417,7 +424,7 @@ class Store:
                 order = await self._order(session, order_id)
                 assert order is not None
                 await self._refresh(session, order, now)
-                notice = await session.get(Notice, (self.owner_id, order_id))
+                notice = await session.get(Notice, (self.owner_id, "card", str(order_id)))
                 if notice and notice.status == "sent":
                     notice.status = "pending"
                     notice.due = int(now.timestamp())
@@ -604,8 +611,26 @@ class Store:
                 updated = parent.deal if parent else Deal()
                 previous = parent.previous if parent else 0
             else:
-                today = now.astimezone(ZoneInfo("Europe/Moscow")).date()
-                updated = deal.change(action, today, value, amount)
+                step = None
+                if action == Action.SUGGEST:
+                    assert current
+                    step = current.suggestion
+                    if not step or step.due <= now.timestamp():
+                        return None
+                elif action in (Action.PLAN, Action.MOVE):
+                    moving = deal.step if action == Action.MOVE else None
+                    step = parse_step(value, now, revision, moving)
+                updated = deal.change(action, now.astimezone(MSK).date(), value, amount, step=step)
+                if (
+                    action == Action.DUE
+                    and deal.step
+                    and deal.step.payment
+                    and updated.due != deal.due
+                ):
+                    linked = suggested(updated.stage, updated.due, int(now.timestamp()), revision)
+                    updated = updated.model_copy(update={"step": linked})
+            if updated.step != deal.step:
+                await self._schedule(session, order_id, deal.step, updated.step)
             event = ApplicationEvent(
                 owner_id=self.owner_id,
                 order_id=order_id,
@@ -616,7 +641,32 @@ class Store:
             )
             session.add(event)
             await session.flush()
-            return event
+        if updated.step != deal.step:
+            self.ready.set()
+        return event
+
+    async def _schedule(
+        self, session: AsyncSession, order_id: int, old: Step | None, new: Step | None
+    ) -> None:
+        if old:
+            prior = await session.get(Notice, (self.owner_id, "step", str(old.key)))
+            if prior and prior.status == "pending":
+                prior.status = "skipped"
+        if new:
+            notice = await session.get(Notice, (self.owner_id, "step", str(new.key)))
+            if not notice:
+                session.add(
+                    Notice(
+                        owner_id=self.owner_id,
+                        kind="step",
+                        key=str(new.key),
+                        order_id=order_id,
+                        due=new.due,
+                    )
+                )
+            elif notice.status == "skipped":
+                # Undo restores the original key, never replay a sent or uncertain reminder.
+                notice.status = "pending"
 
     async def suggestion(self, item: Item, now: datetime) -> Item | None:
         job = item.snapshot.job
@@ -683,42 +733,100 @@ class Store:
                 .values(status="unknown")
             )
 
-    async def claim(self, now: datetime) -> tuple[Item, int | None] | None:
-        async with self._transaction() as session:
-            if await session.get(Paused, self.owner_id):
+    async def _current_step(self, session: AsyncSession, notice: Notice) -> ApplicationEvent | None:
+        assert notice.order_id is not None
+        event = await session.scalar(self._events(notice.order_id).limit(1))
+        step = event.deal.step if event else None
+        return event if step and str(step.key) == notice.key else None
+
+    async def _prepare(
+        self, session: AsyncSession, notice: Notice, now: datetime
+    ) -> Delivery | None:
+        if notice.kind == "digest":
+            items = []
+            for order_id in notice.orders or []:
+                order = await self._order(session, order_id)
+                if order and order.state != "hidden":
+                    item = await self._refresh(session, order, now)
+                    if item.snapshot.result.outcome != Outcome.HIDE:
+                        items.append(item)
+            if items:
+                notice.orders = [i.id for i in items]
+                return Delivery(notice, items)
+            return None
+        assert notice.order_id is not None
+        order = await self._order(session, notice.order_id)
+        assert order is not None
+        if notice.kind == "step":
+            event = await self._current_step(session, notice)
+            if not event:
                 return None
+            # A hidden or expired listing still has an independent deal.
+            return Delivery(notice, [await self._refresh(session, order, now)], event)
+        item = await self._refresh(session, order, now)
+        if item.state == "hidden" or (
+            notice.message_id is None and item.snapshot.result.outcome == Outcome.HIDE
+        ):
+            return None
+        return Delivery(notice, [item])
+
+    async def claim(self, now: datetime) -> Delivery | None:
+        async with self._transaction() as session:
+            query = select(Notice).where(
+                Notice.owner_id == self.owner_id,
+                Notice.status == "pending",
+                Notice.due <= now.timestamp(),
+            )
+            if await session.get(Paused, self.owner_id):
+                query = query.where(Notice.kind == "step")
             pending = await session.scalars(
-                select(Notice)
-                .where(
-                    Notice.owner_id == self.owner_id,
-                    Notice.status == "pending",
-                    Notice.due <= now.timestamp(),
+                query.order_by(
+                    (Notice.kind == "step").desc(),
+                    Notice.due,
+                    (Notice.kind == "digest").desc(),
+                    Notice.order_id,
                 )
-                .order_by(Notice.due, Notice.order_id)
             )
             for notice in pending:
-                order = await self._order(session, notice.order_id)
-                assert order is not None
-                item = await self._refresh(session, order, now)
-                if item.state == "hidden" or (
-                    notice.message_id is None and item.snapshot.result.outcome == Outcome.HIDE
-                ):
-                    notice.status = "skipped"
-                    continue
-                notice.status = "sending"
-                return item, notice.message_id
+                delivery = await self._prepare(session, notice, now)
+                if delivery:
+                    notice.status = "sending"
+                    return delivery
+                notice.status = "skipped"
         return None
 
     async def finish(
-        self, order_id: int, status: str, message_id: int | None, due: datetime
+        self, claimed: Notice, status: str, message_id: int | None, due: datetime
     ) -> None:
         async with self._transaction() as session:
-            await session.execute(
-                update(Notice)
-                .where(
-                    Notice.owner_id == self.owner_id,
-                    Notice.order_id == order_id,
-                    Notice.status == "sending",
-                )
-                .values(status=status, message_id=message_id, due=int(due.timestamp()))
+            notice = await session.get(Notice, (self.owner_id, claimed.kind, claimed.key))
+            if not notice or notice.status != "sending" or claimed.owner_id != self.owner_id:
+                return
+            # A rate-limit response can arrive after the owner changed the step.
+            if status == "pending" and notice.kind == "step":
+                if not await self._current_step(session, notice):
+                    status = "skipped"
+            notice.status = status
+            notice.message_id = message_id
+            notice.due = int(due.timestamp())
+            if status == "sent" and claimed.message_id is None:
+                notice.sent_at = notice.due
+
+    async def delivery_problems(self) -> list[Notice]:
+        async with self.sessions() as session:
+            problems = await session.scalars(
+                select(Notice)
+                .where(Notice.owner_id == self.owner_id, Notice.status.in_(("unknown", "failed")))
+                .order_by(Notice.due.desc())
             )
+            return [n for n in problems if n.kind != "step" or await self._current_step(session, n)]
+
+    async def next_wakeup(self, now: datetime) -> float:
+        async with self.sessions() as session:
+            query = select(func.min(Notice.due)).where(
+                Notice.owner_id == self.owner_id, Notice.status == "pending"
+            )
+            if await session.get(Paused, self.owner_id):
+                query = query.where(Notice.kind == "step")
+            due = await session.scalar(query)
+            return 60 if due is None else min(60, max(0, due - now.timestamp()))

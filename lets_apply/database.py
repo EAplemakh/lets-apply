@@ -5,11 +5,11 @@ from typing import Any
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import URL, Connection, ForeignKeyConstraint, UniqueConstraint, event
+from sqlalchemy import JSON, URL, Connection, ForeignKeyConstraint, UniqueConstraint, event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from .applications import Action, Deal
+from .applications import Action, Deal, Step, suggested
 
 
 class Base(DeclarativeBase):
@@ -44,6 +44,15 @@ class ApplicationEvent(Base):
     @property
     def deal(self) -> Deal:
         return Deal.model_validate_json(self.snapshot)
+
+    @property
+    def suggestion(self) -> Step | None:
+        if self.action not in (Action.ASK, Action.APPLY, Action.WAIT, Action.DUE):
+            return None
+        deal = self.deal
+        if deal.step or deal.closed:
+            return None
+        return suggested(deal.stage, deal.due, self.created, self.id)
 
 
 class ApplicationForm(Base):
@@ -98,8 +107,17 @@ class SourceState(Base):
     added: Mapped[int] = mapped_column(default=0)
     errors: Mapped[int] = mapped_column(default=0)
     cursor: Mapped[str | None]
-    digest: Mapped[str | None]
     reasons: Mapped[str | None]
+
+
+class SourceErrorEvent(Base):
+    __tablename__ = "source_errors"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int]
+    source: Mapped[str]
+    created: Mapped[int]
+    partial: Mapped[bool]
 
 
 class Paused(Base):
@@ -117,10 +135,14 @@ class Notice(Base):
     )
 
     owner_id: Mapped[int] = mapped_column(primary_key=True)
-    order_id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(primary_key=True)
+    order_id: Mapped[int | None]
+    orders: Mapped[list[int] | None] = mapped_column(JSON)
     status: Mapped[str] = mapped_column(default="pending")
     due: Mapped[int]
     message_id: Mapped[int | None]
+    sent_at: Mapped[int | None]
 
 
 def migrate(connection: Connection) -> None:

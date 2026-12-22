@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from aiogram import Dispatcher, Router
@@ -13,6 +13,7 @@ from . import application_bot
 from .application_bot import contains_button
 from .demo import DEMO_COMMANDS, changed_rate, publications
 from .models import Outcome
+from .pilot import pilot
 from .presentation import action_text, card
 from .sources import SOURCES, Source
 from .store import Item, Store
@@ -20,12 +21,13 @@ from .store import Item, Store
 HELP = (
     "Бот ищет заказы на Himalayas, Hacker News и в лентах RSS/Atom. "
     "Отклики отправляешь только ты.\n"
-    "/today — до семи лучших находок за 24 часа\n"
+    "/today — находки за 24 часа и ближайшие шаги\n"
     "/check — заказы, где нужно уточнить условия\n"
-    "/pause и /resume — приостановить и возобновить доставку находок\n"
+    "/pause и /resume — управлять находками. Напоминания остаются\n"
     "/saved — закладки. «Скрыть» убирает заказ из закладок.\n"
     "/applications — активные и закрытые сделки. На карточке нажми «Сделка», "
-    "затем «Уточнил» или «Откликнулся».\n"
+    "затем «Уточнил» или «Откликнулся» и выбери следующий шаг.\n"
+    "/pilot — сводка за 14 дней без учебных заказов\n"
     "/continue и /cancel — продолжить или отменить ввод по сделке\n"
     "/start — подборка после первого обхода\n"
     "/sources — состояние источников и время следующего обхода\n"
@@ -207,7 +209,7 @@ async def start(
     message: Message, command: CommandObject, store: Store, active_sources: tuple[Source, ...]
 ) -> None:
     if command.command == "start":
-        now = datetime.now(UTC)
+        now = store.clock()
         states = [await store.source_state(source.name) for source in active_sources]
         if any(states):
             items = {}
@@ -224,7 +226,7 @@ async def start(
     if command.command == "help" or not scenario or scenario not in DEMO_COMMANDS:
         await message.answer(HELP)
         return
-    now = datetime.now(UTC)
+    now = store.clock()
     name = "ready" if scenario == "rate" else scenario
     item = await store.find("A", name, now)
     if not item:
@@ -239,7 +241,8 @@ async def notifications(message: Message, command: CommandObject, store: Store) 
     await store.set_paused(pause)
     if pause:
         await message.answer(
-            "Уведомления на паузе. Поиск продолжается. Находки доступны в /today и /check. "
+            "Уведомления на паузе. Поиск и напоминания по сделкам работают. "
+            "Находки доступны в /today и /check. "
             "Чтобы получить накопившиеся уведомления, отправь /resume."
         )
     else:
@@ -251,14 +254,18 @@ async def browse(
 ) -> None:
     checks = command.command == "check"
     names = tuple(s.name for s in active_sources)
-    items = await store.browse(names, datetime.now(UTC), checks=checks)
+    items = await store.browse(names, store.clock(), checks=checks)
     if checks:
         await show_checks(message, items)
         return
     count = sum(i.snapshot.result.outcome == Outcome.CHECK for i in items)
     title = f"Находки за последние 24 часа · всего {len(items)} · для проверки {count}"
+    problems = await application_bot.warnings(store)
+    if problems:
+        await message.answer("\n".join(problems))
     body, markup = overview(items[:7], title)
     await message.answer(body, reply_markup=markup)
+    await application_bot.applications(message, store, today=True)
 
 
 class CheckPage(CallbackData, prefix="checks"):
@@ -284,12 +291,12 @@ async def next_checks(
         return
     await query.answer()
     names = tuple(s.name for s in active_sources)
-    items = await store.browse(names, datetime.now(UTC), checks=True, before=callback_data.before)
+    items = await store.browse(names, store.clock(), checks=True, before=callback_data.before)
     await show_checks(message, items)
 
 
 async def saved(message: Message, store: Store) -> None:
-    items = await store.saved(datetime.now(UTC))
+    items = await store.saved(store.clock())
     if not items:
         await message.answer("Закладок пока нет. Открой /start и нажми «Сохранить».")
     for item in items:
@@ -302,7 +309,7 @@ async def handle_button(query: CallbackQuery, callback_data: Button, store: Stor
     if not contains_button(query.message.reply_markup, query.data):
         await query.answer("Действие недоступно")
         return
-    now = datetime.now(UTC)
+    now = store.clock()
     data = callback_data
     item = await store.get(data.order_id, now)
     if not item or item.revision != data.revision:
@@ -363,6 +370,7 @@ def create_dispatcher(store: Store, active_sources: tuple[Source, ...] = SOURCES
     router.callback_query.filter(owner)
     router.message.register(start, CommandStart())
     router.message.register(start, Command("demo", "help"))
+    router.message.register(pilot, Command("pilot"))
     router.message.register(sources, Command("sources"))
     router.message.register(browse, Command("today", "check"))
     router.message.register(notifications, Command("pause", "resume"))

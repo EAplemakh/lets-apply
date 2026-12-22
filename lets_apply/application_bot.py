@@ -1,7 +1,6 @@
 """Owner-only Telegram screens for manual applications and payments."""
 
-from datetime import UTC, datetime
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -14,14 +13,13 @@ from aiogram.types import (
     Message,
 )
 
-from .applications import INPUT, NEXT, PAYMENT, UNPAID, Action, Deal, money
+from .applications import INPUT, MSK, NEXT, PAYMENT, UNPAID, Action, Deal, Step, money
 from .database import ApplicationEvent, ApplicationForm
 from .models import Job, Outcome
 from .store import Item, Store
 
 STALE = "Сделка изменилась. Открой её заново через /applications."
 PENDING = "Есть незавершённый ввод. /continue — продолжить, /cancel — отменить."
-MSK = ZoneInfo("Europe/Moscow")
 
 
 class DealButton(CallbackData, prefix="deal"):
@@ -49,8 +47,16 @@ def total(minor: int, currency: str | None) -> str:
     return f"{minor // 100},{minor % 100:02d} {currency}"
 
 
+def step_text(step: Step) -> str:
+    return f"{datetime.fromtimestamp(step.due, MSK):%d.%m.%Y %H:%M} МСК · {step.title}"
+
+
 def summary(deal: Deal) -> str:
     lines = [str(deal.stage or "Без статуса")]
+    if deal.step:
+        lines.append("Следующий шаг · " + step_text(deal.step))
+        if deal.step.payment:
+            lines.append("Напоминание привязано к сроку оплаты.")
     if deal.expected:
         lines.append("Договорились на " + total(deal.expected, deal.currency))
     if deal.due:
@@ -64,10 +70,12 @@ def summary(deal: Deal) -> str:
     return "\n".join(lines)
 
 
-def controls(item: Item, revision: int, deal: Deal, closing: bool = False) -> InlineKeyboardMarkup:
-    def choice(action: Action) -> InlineKeyboardButton:
+def controls(
+    item: Item, revision: int, deal: Deal, closing: bool = False, offer: Step | None = None
+) -> InlineKeyboardMarkup:
+    def choice(action: Action, label: str = "") -> InlineKeyboardButton:
         data = DealButton(order_id=item.id, revision=revision, action=action.name)
-        return button(str(action), data)
+        return button(label or str(action), data)
 
     rows: list[list[InlineKeyboardButton]] = []
     if closing:
@@ -78,6 +86,15 @@ def controls(item: Item, revision: int, deal: Deal, closing: bool = False) -> In
     if steps := NEXT.get(deal.stage):
         rows.append([choice(action) for action in steps])
     if deal.stage:
+        if not deal.closed:
+            if offer:
+                stamp = datetime.fromtimestamp(offer.due, MSK)
+                rows.append([choice(Action.SUGGEST, f"Напомнить {stamp:%d.%m в %H:%M} МСК")])
+            if deal.step:
+                rows.append([choice(Action.MOVE), choice(Action.DONE)])
+                rows.append([choice(Action.PLAN, "Заменить шаг"), choice(Action.CANCEL)])
+            else:
+                rows.append([choice(Action.PLAN)])
         rows.append([choice(Action.NOTE), choice(Action.CHANNEL)])
         for action in (Action.EXPECTED, Action.DUE, Action.RECEIVED):
             if action in deal.actions():
@@ -98,28 +115,73 @@ def controls(item: Item, revision: int, deal: Deal, closing: bool = False) -> In
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def heading(item: Item) -> str:
+    job = item.snapshot.job
+    title = " · ".join(filter(None, (job.company[:90], job.title[:150])))
+    return f"Сделка №{item.id} · {title}"
+
+
+def reminder(item: Item, event: ApplicationEvent) -> tuple[str, InlineKeyboardMarkup]:
+    deal = event.deal
+    return (
+        f"Напоминание · {heading(item)}\n{summary(deal)}\n/applications — все сделки",
+        controls(item, event.id, deal),
+    )
+
+
 async def show_deal(message: Message, store: Store, item: Item) -> None:
     latest = await store.history(item.id, limit=1)
     deal = latest[0].deal if latest else Deal()
     revision = latest[0].id if latest else 0
-    job = item.snapshot.job
-    title = " · ".join(filter(None, (job.company[:90], job.title[:150])))
-    lines = [f"Сделка №{item.id} · {title}"]
+    lines = [heading(item)]
     if not item.snapshot.links:
         lines.append("Публикация закрыта")
     lines.append(summary(deal))
+    offer = latest[0].suggestion if latest else None
+    if offer and offer.due <= store.clock().timestamp():
+        offer = None
+    if offer:
+        lines.append(f"Предложение · {step_text(offer)}. Для напоминания нажми кнопку.")
+    if deal.step and deal.step.due <= store.clock().timestamp():
+        lines.append("Срок шага наступил.")
+        lines.extend(await warnings(store, deal.step))
     if not deal.stage:
         lines.append("Отметь, что уже сделал. Бот ничего не отправит заказчику.")
     lines.append("/applications — все сделки")
-    await message.answer("\n".join(lines), reply_markup=controls(item, revision, deal))
+    await message.answer("\n".join(lines), reply_markup=controls(item, revision, deal, offer=offer))
 
 
-async def applications(message: Message, store: Store, offset: int = 0) -> None:
+async def warnings(store: Store, step: Step | None = None) -> list[str]:
+    problems = await store.delivery_problems()
+    if step:
+        problems = [n for n in problems if n.kind == "step" and n.key == str(step.key)]
+    lines = []
+    for status, label in (("unknown", "Доставка не подтверждена"), ("failed", "Не доставлено")):
+        affected = [n for n in problems if n.status == status]
+        if affected:
+            labels = {"card": "заказ", "step": "шаг сделки"}
+            ids = [
+                f"{labels[n.kind]} №{n.order_id}" if n.order_id else f"сводка {n.key}"
+                for n in affected[:5]
+            ]
+            lines.append(f"{label} · {len(affected)} ({', '.join(ids)}). Сверь с чатом.")
+    return lines
+
+
+async def applications(
+    message: Message, store: Store, offset: int = 0, *, today: bool = False
+) -> None:
     entries = await store.applications()
+    now = store.clock().timestamp()
+    if today:
+        entries = [(event, job) for event, job in entries if event.deal.step]
     if not entries:
-        await message.answer("Сделок пока нет. Открой заказ и нажми «Сделка».")
+        if not today:
+            await message.answer("Сделок пока нет. Открой заказ и нажми «Сделка».")
         return
     groups: dict[str, list[tuple[ApplicationEvent, Deal, Job]]] = {
+        "Просроченные": [],
+        "Ближайшие": [],
         "Активные": [],
         "Закрытые": [],
         "Отменённые": [],
@@ -127,8 +189,17 @@ async def applications(message: Message, store: Store, offset: int = 0) -> None:
     for event, job in entries:
         deal = event.deal
         group = "Закрытые" if deal.closed else "Активные" if deal.stage else "Отменённые"
+        if deal.step:
+            group = "Просроченные" if deal.step.due <= now else "Ближайшие"
         groups[group].append((event, deal, job))
-    lines = ["Мои сделки · сначала последние изменения"]
+    for group in ("Просроченные", "Ближайшие"):
+        groups[group].sort(key=lambda row: row[1].step.due if row[1].step else 0)
+    lines = ["Мои следующие шаги · /applications" if today else "Мои сделки · сначала по сроку"]
+    if not today:
+        problems = await store.delivery_problems()
+        issues = {n.key: n.status for n in problems if n.kind == "step"}
+    else:
+        issues = {}
     if await store.form():
         lines.append(PENDING)
     rows: list[list[InlineKeyboardButton]] = []
@@ -142,13 +213,20 @@ async def applications(message: Message, store: Store, offset: int = 0) -> None:
         for event, deal, job in page:
             label = f"№{event.order_id} · {deal.stage or 'Без статуса'}"
             lines.append(" · ".join(filter(None, (label, job.company[:60], job.title[:100]))))
+            if deal.step:
+                lines.append(step_text(deal.step))
+                status = issues.get(str(deal.step.key))
+                if status:
+                    lines.append(
+                        "Доставка не подтверждена" if status == "unknown" else "Не доставлено"
+                    )
             if deal.stage == Action.WAIT and deal.due and deal.expected:
                 lines.append(f"{total(deal.expected, deal.currency)} до {deal.due:%d.%m.%Y}")
             elif deal.received and deal.paid_on:
                 lines.append(f"{total(deal.received, deal.currency)} · {deal.paid_on:%d.%m.%Y}")
             data = DealButton(order_id=event.order_id, revision=event.id, action="open")
             rows.append([button(label, data)])
-    if next_offset < len(entries):
+    if not today and next_offset < len(entries):
         rows.append([button("Следующие →", Page(cursor=next_offset))])
     if not rows:
         await message.answer("Список изменился. Открой /applications.")
@@ -160,6 +238,8 @@ def describe(event: ApplicationEvent) -> str:
     deal, action = event.deal, event.action
     if action == Action.UNDO:
         return "Изменение отменено. Восстановлено\n" + summary(deal)
+    if action in (Action.SUGGEST, Action.PLAN, Action.MOVE) and deal.step:
+        return f"{action} · {step_text(deal.step)}"
     if action == Action.CHANNEL:
         return f"Канал · {deal.channel}"
     if action == Action.NOTE:
@@ -169,7 +249,10 @@ def describe(event: ApplicationEvent) -> str:
         return f"{label} · {total(deal.expected, deal.currency)}"
     if action in (Action.WAIT, Action.DUE) and deal.due:
         label = "Жду оплату" if action == Action.WAIT else "Срок оплаты исправлен"
-        return f"{label} · {deal.due:%d.%m.%Y}"
+        date_line = f"{label} · {deal.due:%d.%m.%Y}"
+        if deal.step and deal.step.payment:
+            date_line += "\nНапоминание · " + step_text(deal.step)
+        return date_line
     if action in PAYMENT and deal.received and deal.paid_on:
         label = "Оплачено" if action == Action.PAID else "Платёж исправлен"
         return f"{label} · {total(deal.received, deal.currency)} · {deal.paid_on:%d.%m.%Y}"
@@ -181,10 +264,14 @@ async def history(message: Message, store: Store, page: Page) -> None:
     lines = [f"История сделки №{page.order_id} · МСК · сначала новые"]
     for event in events[:4]:
         stamp = datetime.fromtimestamp(event.created, MSK)
-        lines.append(f"\n{stamp:%d.%m.%Y %H:%M} · {describe(event)}")
+        line = f"\n{stamp:%d.%m.%Y %H:%M} · {describe(event)}"
+        if len("\n".join(lines)) + len(line) > 4000:
+            break
+        lines.append(line)
     rows = []
-    if len(events) > 4:
-        rows.append([button("Раньше →", Page(order_id=page.order_id, cursor=events[3].id))])
+    shown = len(lines) - 1
+    if len(events) > shown:
+        rows.append([button("Раньше →", Page(order_id=page.order_id, cursor=events[shown - 1].id))])
     if events:
         rows.append(
             [
@@ -209,7 +296,15 @@ async def navigate(query: CallbackQuery, callback_data: Page, store: Store) -> N
         await applications(message, store, callback_data.cursor)
 
 
-def question(action: Action, deal: Deal, amount: int | None) -> str:
+def question(action: Action, deal: Deal, amount: int | None, now: datetime) -> str:
+    if action == Action.PLAN:
+        tomorrow = now.astimezone(MSK).date() + timedelta(days=1)
+        return (
+            "Введи ДД.ММ.ГГГГ ЧЧ:ММ и действие до 160 символов (МСК). "
+            f"Например, {tomorrow:%d.%m.%Y} 10:00 Отправить оценку"
+        )
+    if action == Action.MOVE:
+        return "На когда перенести? Введи ДД.ММ.ГГГГ ЧЧ:ММ (МСК)."
     if action == Action.NOTE:
         return "Напиши заметку до 500 символов. Предыдущая останется в истории."
     if action == Action.CHANNEL:
@@ -235,7 +330,8 @@ async def prompt(
     amount: int | None = None,
     error: str = "",
 ) -> None:
-    body = f"Сделка №{event.order_id} · {action}\n{question(action, event.deal, amount)}"
+    text = question(action, event.deal, amount, store.clock())
+    body = f"Сделка №{event.order_id} · {action}\n{text}"
     if error:
         body = f"{error}\n{body}"
     sent = await message.answer(
@@ -258,7 +354,7 @@ async def handle_deal(query: CallbackQuery, callback_data: DealButton, store: St
     if not isinstance(message, Message) or not contains_button(message.reply_markup, query.data):
         await query.answer("Действие недоступно")
         return
-    now = datetime.now(UTC)
+    now = store.clock()
     item = await store.get(data.order_id, now)
     if not item:
         await query.answer(STALE)
@@ -322,7 +418,7 @@ async def answer_form(message: Message, store: Store) -> None:
     if not message.reply_to_message or message.reply_to_message.message_id != form.prompt_id:
         await message.answer("Ответь на последний вопрос бота. " + PENDING)
         return
-    now = datetime.now(UTC)
+    now = store.clock()
     try:
         if form.action in PAYMENT and form.amount is None:
             amount, _ = money(message.text, current.deal.currency)

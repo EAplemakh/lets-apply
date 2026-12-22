@@ -51,7 +51,7 @@ async def test_cache_survives_restart_and_304_does_not_reimport(tmp_path):
             await search_once(store, http, NOW, PYTHON)
             assert requests[0].url == PYTHON_URL
             assert "if-none-match" not in requests[0].headers
-            assert not await store.claim(NOW) and not await store.take_digest(NOW)
+            assert not await store.claim(NOW)
             (first,) = await store.recent(PYTHON.name, NOW)
         async with open_database(path) as db:
             store = Store(db, OWNER, PROFILE)
@@ -72,7 +72,7 @@ async def test_cache_survives_restart_and_304_does_not_reimport(tmp_path):
             await search_once(store, http, NOW + STEP * 3, PYTHON)
             assert "if-none-match" not in requests[3].headers
             assert "if-modified-since" not in requests[3].headers
-            item, _ = await store.claim(NOW + STEP * 3)
+            (item,) = (await store.claim(NOW + STEP * 3)).items
             assert item.snapshot.job.url.endswith("/2/")
             assert not await store.claim(NOW + STEP * 3)
 
