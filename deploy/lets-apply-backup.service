@@ -1,0 +1,11 @@
+[Unit]
+Description=Create a LetsApply encrypted SQLite snapshot
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/lets-apply
+UMask=0077
+ExecStartPre=/usr/bin/findmnt -rn -M /srv/lets-apply -S /dev/mapper/lets-apply -t ext4
+ExecStart=/usr/bin/docker compose run --rm -T --no-deps --pull never backup create

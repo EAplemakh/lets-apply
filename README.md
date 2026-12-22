@@ -217,6 +217,89 @@ test ! -e "$APP_HOME/data.previous" &&
 через `.venv/bin/python -m lets_apply.backup` с каталогами `data`, `backups`,
 `secrets` и `restore` относительно текущего каталога.
 
+### VPS с ручной разблокировкой LUKS
+
+В [deploy](deploy) лежат файлы для Linux с systemd, Docker Compose и
+отдельным томом LUKS2. После каждой перезагрузки сервера выполни на
+доверенной машине из корня проекта следующую команду. Замени `HOST`
+адресом своего VPS с заранее проверенным ключом SSH.
+
+~~~sh
+ssh -T -o StrictHostKeyChecking=yes root@HOST /usr/local/sbin/lets-apply-up < secrets/vps-luks.key
+~~~
+
+До разблокировки бот и таймер копирования не работают. Docker при старте
+может показать `Exited (127)`, если каталоги на томе ещё недоступны.
+Команда выше передаёт ключ через
+[стандартный ввод cryptsetup](https://man7.org/linux/man-pages/man8/cryptsetup-open.8.html),
+проверяет источник монтирования и наличие настроек, запускает готовый
+образ и таймер. Повторный запуск допустим. Проверь `/sources` и `/today`.
+Пока работает VPS, не запускай `make run` с тем же токеном.
+
+**Что должно быть подготовлено на сервере**
+
+- Код и Compose в `/opt/lets-apply`, образ `lets-apply-bot:local`.
+  В `/opt/lets-apply/.env` только пути и идентификаторы из
+  [compose.env.example](deploy/compose.env.example). Токен туда не клади.
+- Файл LUKS2 `/var/lib/lets-apply/private.luks` с ext4 внутри.
+  Устройство `/dev/mapper/lets-apply` монтируется в `/srv/lets-apply`.
+  Оставь точку монтирования пустой под томом. Создавай каталоги только
+  после проверки монтирования. Внутри нужны `config` с `.env` и
+  `profile.yaml`, `data`, `restore`, `secrets` с отдельным `backup.key`.
+  Каталог для зашифрованных архивов — `/var/lib/lets-apply/backups`.
+  Владелец этих пяти каталогов и их содержимого — 10001:10001,
+  права каталогов 700, файлов 600. Ключ разблокировки храни вне сервера.
+- На доверенной машине держи оба ключа в защищённом месте. Потеря
+  единственного ключа LUKS лишит доступа к тому. Архивы на том же VPS
+  помогают при повреждении базы, но будут потеряны вместе с сервером.
+
+Если с VPS не удаётся скачать зависимости, для сервера x86_64 можно
+собрать образ на доверенной машине и передать его по SSH без публикации.
+Выполняй из корня проекта. Сравни идентификаторы образа в выводе.
+
+~~~sh
+docker buildx build --platform linux/amd64 --load -t lets-apply:amd64 .
+docker image inspect lets-apply:amd64 --format '{{.Architecture}} {{.Id}}'
+docker image save lets-apply:amd64 | gzip -1 | ssh -T -o StrictHostKeyChecking=yes root@HOST 'docker load'
+ssh -T -o StrictHostKeyChecking=yes root@HOST 'docker image inspect lets-apply:amd64 --format "{{.Architecture}} {{.Id}}"'
+~~~
+
+После сверки на VPS выполни `docker tag lets-apply:amd64 lets-apply-bot:local`.
+Установи файлы из корня проекта на VPS от root после подготовки тома,
+конфигурации и образа. Сначала останови прежний polling. Следующие команды
+предназначены для первой установки в отдельный каталог без рабочего `.env`.
+
+~~~sh
+install -m 600 deploy/compose.env.example /opt/lets-apply/.env
+install -m 700 deploy/lets-apply-up /usr/local/sbin/
+install -m 644 deploy/lets-apply-backup.service deploy/lets-apply-backup.timer /etc/systemd/system/
+systemctl daemon-reload
+systemd-analyze verify lets-apply-backup.service lets-apply-backup.timer
+~~~
+
+После запуска с доверенной машины проверь первую копию вручную на VPS.
+Таймер запускается вместе с ботом командой разблокировки. Ежедневный
+запуск назначен на 01:00 UTC (04:00 МСК). Если время пропущено, при
+следующей активации [таймер с Persistent=true](https://man7.org/linux/man-pages/man5/systemd.timer.5.html)
+выполнит пропущенное задание один раз.
+
+~~~sh
+cd /opt/lets-apply
+docker compose ps
+systemctl start lets-apply-backup.service
+systemctl list-timers lets-apply-backup.timer
+systemctl show lets-apply-backup.service -p Result -p ExecMainStatus
+journalctl -u lets-apply-backup.service -n 15 --no-pager
+df -h /srv/lets-apply /var/lib/lets-apply
+~~~
+
+При ошибке служба перейдёт в состояние `failed`. Внешнего оповещения
+нет. Сверяй время и имя последнего архива в журнале. Проверь
+восстановление по инструкции выше, сохраняя рабочий каталог `data`.
+Перед заменой базы останови таймер через
+`systemctl stop lets-apply-backup.timer` и дождись завершения службы.
+После восстановления снова запусти команду разблокировки.
+
 ### Как добавить источник
 
 Для обычной публичной ленты достаточно `feeds.yaml`. Для нового API сначала

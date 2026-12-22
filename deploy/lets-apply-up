@@ -1,0 +1,23 @@
+#!/bin/sh
+# Run on the VPS over SSH. Only cryptsetup may read the key from stdin.
+set -eu
+umask 077
+cd /opt/lets-apply
+volume=/srv/lets-apply
+device=/dev/mapper/lets-apply
+
+if ! mountpoint -q "$volume"; then
+    if [ ! -b "$device" ]; then
+        cryptsetup open --type luks --key-file=- /var/lib/lets-apply/private.luks lets-apply
+    fi
+    mount -o nosuid,nodev,noexec "$device" "$volume"
+fi
+exec </dev/null
+findmnt -rn -M "$volume" -S "$device" -t ext4
+for file in config/.env config/profile.yaml secrets/backup.key; do
+    test -s "$volume/$file" || { echo "Missing $file" >&2; exit 1; }
+done
+docker compose up -d --no-build --pull never bot
+systemctl start lets-apply-backup.timer
+docker compose ps bot
+systemctl list-timers lets-apply-backup.timer

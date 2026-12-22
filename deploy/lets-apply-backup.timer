@@ -1,0 +1,6 @@
+[Unit]
+Description=Daily LetsApply backup after manual unlock
+
+[Timer]
+OnCalendar=*-*-* 01:00:00 UTC
+Persistent=true
