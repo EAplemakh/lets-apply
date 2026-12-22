@@ -105,7 +105,7 @@ def card(
     lines.append(" · ".join(terms))
     lines.extend(result.reasons)
     if demo:
-        lines.append("Другие примеры — /help")
+        lines.append("Другие примеры — /demo · Как пользоваться — /help")
     elif job.published_at is None:
         lines.append("Дата публикации неизвестна")
     if details:

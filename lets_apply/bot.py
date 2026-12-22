@@ -1,8 +1,9 @@
 import json
 from datetime import datetime
+from itertools import batched
 from zoneinfo import ZoneInfo
 
-from aiogram import Dispatcher, Router
+from aiogram import Bot, Dispatcher, Router
 from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandObject, CommandStart, Filter
 from aiogram.filters.callback_data import CallbackData
@@ -10,40 +11,15 @@ from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from . import application_bot, privacy
-from .application_bot import contains_button
+from .application_bot import button, contains_button
 from .demo import DEMO_COMMANDS, changed_rate, publications
+from .menu import HELP, CommandMenu
 from .models import Outcome
 from .pilot import pilot
 from .presentation import action_text, card
 from .sources import SOURCES, Source
 from .store import Item, Store
 
-HELP = (
-    "Бот ищет заказы на Himalayas, Hacker News и в лентах RSS/Atom. "
-    "Отклики отправляешь только ты.\n"
-    "/today — находки за 24 часа и ближайшие шаги\n"
-    "/check — заказы, где нужно уточнить условия\n"
-    "/pause и /resume — управлять находками. Напоминания остаются\n"
-    "/settings — пороги уведомлений и пауза\n"
-    "/privacy — хранение и удаление данных · /delete_my_data\n"
-    "/saved — закладки. «Скрыть» убирает заказ из закладок.\n"
-    "/applications — активные и закрытые сделки. На карточке нажми «Сделка», "
-    "затем «Уточнил» или «Откликнулся» и выбери следующий шаг.\n"
-    "/pilot — сводка за 14 дней без учебных заказов\n"
-    "/continue и /cancel — продолжить или отменить ввод по сделке\n"
-    "/start — подборка после первого обхода\n"
-    "/sources — состояние источников и время следующего обхода\n"
-    "/demo worldwide — пример, условия нужно уточнить\n"
-    "/demo ready — все условия подтверждены, два источника\n"
-    "/demo rate — изменить ставку ready на 55 USD/ч\n"
-    "/demo role — другая роль той же компании\n"
-    "/demo similar — возможный дубль ready, сравни в «Подробнее»\n"
-    "/demo ru — пример на русском\n"
-    "/demo eu — только ЕС\n"
-    "/demo paid — платный отклик\n"
-    "/demo unknown — цена отклика неизвестна\n"
-    "/demo fixed — фиксированная сумма без оценки часов"
-)
 STALE = "Карточка изменилась. Открой её заново через /start, /today, /check, /saved или /demo."
 
 
@@ -207,9 +183,26 @@ async def sources(message: Message, store: Store, active_sources: tuple[Source, 
         await message.answer("\n".join(lines))
 
 
+class Demo(CallbackData, prefix="example"):
+    scenario: str
+
+
 async def start(
-    message: Message, command: CommandObject, store: Store, active_sources: tuple[Source, ...]
+    message: Message,
+    command: CommandObject,
+    store: Store,
+    active_sources: tuple[Source, ...],
+    menu: CommandMenu,
+    bot: Bot,
 ) -> None:
+    if menu.retry:
+        await menu.publish(bot)
+    if command.command == "help":
+        help_markup = InlineKeyboardMarkup(
+            inline_keyboard=[[button("Открыть учебный заказ", Demo(scenario="ready"))]]
+        )
+        await message.answer(HELP, parse_mode="HTML", reply_markup=help_markup)
+        return
     if command.command == "start":
         now = store.clock()
         states = [await store.source_state(source.name) for source in active_sources]
@@ -225,9 +218,33 @@ async def start(
             await message.answer(body, reply_markup=markup)
             return
     scenario = "worldwide" if command.command == "start" else command.args
-    if command.command == "help" or not scenario or scenario not in DEMO_COMMANDS:
-        await message.answer(HELP)
+    if not scenario or scenario not in DEMO_COMMANDS:
+        choices = [button(label, Demo(scenario=name)) for name, label in DEMO_COMMANDS.items()]
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[list(row) for row in batched(choices, 2, strict=False)]
+        )
+        await message.answer(
+            "Выбери вымышленный заказ. Начни с «Готов к отклику», чтобы попробовать «Черновик».",
+            reply_markup=markup,
+        )
         return
+    await show_demo(message, store, scenario)
+
+
+async def select_demo(query: CallbackQuery, callback_data: Demo, store: Store) -> None:
+    message = query.message
+    if (
+        not isinstance(message, Message)
+        or callback_data.scenario not in DEMO_COMMANDS
+        or not contains_button(message.reply_markup, query.data)
+    ):
+        await query.answer("Действие недоступно")
+        return
+    await query.answer()
+    await show_demo(message, store, callback_data.scenario)
+
+
+async def show_demo(message: Message, store: Store, scenario: str) -> None:
     now = store.clock()
     name = "ready" if scenario == "rate" else scenario
     item = await store.find("A", name, now)
@@ -378,14 +395,20 @@ def create_dispatcher(store: Store, active_sources: tuple[Source, ...] = SOURCES
     router.message.register(browse, Command("today", "check"))
     router.message.register(notifications, Command("pause", "resume"))
     router.message.register(saved, Command("saved"))
+    router.callback_query.register(select_demo, Demo.filter())
     router.callback_query.register(handle_button, Button.filter())
     router.callback_query.register(next_checks, CheckPage.filter())
     application_bot.register(router)
     router.callback_query.register(old_button)
 
-    # Finish binding a ForceReply prompt before processing the user's next update.
+    menu = CommandMenu(store.owner_id)
     dispatcher = Dispatcher(
-        store=store, active_sources=active_sources, events_isolation=SimpleEventIsolation()
+        store=store,
+        active_sources=active_sources,
+        menu=menu,
+        # Finish binding a ForceReply prompt before processing the user's next update.
+        events_isolation=SimpleEventIsolation(),
     )
+    dispatcher.startup.register(menu.publish)
     dispatcher.include_router(router)
     return dispatcher

@@ -1,16 +1,28 @@
+import re
 from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage
+from aiogram import Bot
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import AnswerCallbackQuery, EditMessageText, SendMessage, SetMyCommands
 from aiogram.test import Blueprint, BotTestEnvironment, build_environment
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from aiogram.types import (
+    BotCommandScopeChat,
+    CallbackQuery,
+    Chat,
+    MenuButtonCommands,
+    Message,
+    Update,
+    User,
+)
 
 from lets_apply.applications import Action
 from lets_apply.bot import create_dispatcher
 from lets_apply.database import open_database
-from lets_apply.demo import publications
+from lets_apply.demo import DEMO_COMMANDS, publications
+from lets_apply.menu import HELP
 from lets_apply.profile import EXAMPLE, load_profile
 from lets_apply.store import Store
 
@@ -31,6 +43,51 @@ async def telegram(sessions):
     store = Store(sessions, OWNER, load_profile(EXAMPLE))
     async with build_environment(world, create_dispatcher(store)) as env:
         yield env
+
+
+async def test_native_menu_only_for_owner(sessions):
+    dispatcher = create_dispatcher(Store(sessions, OWNER, load_profile(EXAMPLE)))
+    bot = AsyncMock(spec=Bot)
+    await dispatcher.emit_startup(bot=bot)
+    bot.set_my_commands.assert_awaited_once()
+    options = bot.set_my_commands.await_args.kwargs
+    assert options["scope"] == BotCommandScopeChat(chat_id=OWNER)
+    commands = options["commands"]
+    names = [entry.command for entry in commands]
+    assert names[:5] == ["today", "check", "saved", "applications", "help"]
+    assert len(set(names)) == len(names)
+    assert set(names) == set(re.findall(r"/([a-z_]+)", re.sub("<[^>]+>", "", HELP)))
+    for entry in commands:
+        assert re.fullmatch("[a-z_0-9]{1,32}", entry.command)
+        assert 1 <= len(entry.description) <= 256
+    bot.set_chat_menu_button.assert_awaited_once()
+    button = bot.set_chat_menu_button.await_args.kwargs
+    assert button["chat_id"] == OWNER
+    assert button["menu_button"] == MenuButtonCommands()
+
+
+async def test_menu_retries_after_first_contact(sessions, monkeypatch):
+    dispatcher = create_dispatcher(Store(sessions, OWNER, load_profile(EXAMPLE)))
+    error = TelegramBadRequest(method=SetMyCommands(commands=[]), message="chat not found")
+    commands = AsyncMock(side_effect=[error, True])
+    menu = AsyncMock(return_value=True)
+    monkeypatch.setattr(Bot, "set_my_commands", commands)
+    monkeypatch.setattr(Bot, "set_chat_menu_button", menu)
+    world = Blueprint()
+    for uid in (OWNER, OTHER):
+        world.add_private_chat(world.add_user(id=uid))
+    async with build_environment(world, dispatcher) as env:
+        await dispatcher.emit_startup(bot=env.bot)
+        await env.user(OTHER).send("/help")
+        assert not env.calls
+        commands.assert_awaited_once()
+        menu.assert_not_awaited()
+        owner = env.user(OWNER)
+        await owner.send("/start")
+        assert "Вымышленный заказ" in owner.chat.messages[-1].text
+        await owner.send("/help")
+        assert commands.await_count == 2
+        menu.assert_awaited_once()
 
 
 async def test_start_then_details(telegram: BotTestEnvironment):
@@ -175,6 +232,21 @@ async def test_help_and_local_profile(sessions):
         assert "/demo ready" in owner.chat.messages[-1].text
         await owner.send("/start")
         assert "65/100" in owner.chat.messages[-1].text
+
+
+async def test_help_and_demo_without_typing_arguments(telegram):
+    owner = telegram.user(OWNER)
+    await owner.send("/help")
+    help_message = owner.chat.messages[-1]
+    assert "/today" in help_message.text and "Откликнулся" in help_message.text
+    assert "Вымышленный заказ" in (await click(owner, "Открыть учебный заказ")).text
+    assert "timing each stage" in (await click(owner, "Черновик")).text
+    await owner.send("/demo")
+    picker = owner.chat.messages[-1]
+    labels = [b.text for row in picker.reply_markup.inline_keyboard for b in row]
+    assert labels == list(DEMO_COMMANDS.values())
+    assert "Проверить" in (await click(owner, "Уточнить условия")).text
+    assert "55 USD/ч" in (await click(owner, "Ставка", picker)).text
 
 
 def find_button(message, label):

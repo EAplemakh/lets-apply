@@ -5,7 +5,18 @@ from .collection import Posting
 from .models import Budget, Job
 
 SCENARIOS = ("worldwide", "ready", "eu", "paid", "unknown", "fixed", "ru")
-DEMO_COMMANDS = (*SCENARIOS, "rate", "role", "similar")
+DEMO_COMMANDS = {
+    "ready": "Готов к отклику",
+    "worldwide": "Уточнить условия",
+    "ru": "На русском",
+    "fixed": "Фиксированная цена",
+    "rate": "Ставка 55 USD/ч",
+    "similar": "Возможный дубль",
+    "role": "Другая роль",
+    "eu": "Только ЕС",
+    "paid": "Платный отклик",
+    "unknown": "Цена отклика неясна",
+}
 
 
 def example(scenario: str, now: datetime) -> Job:
