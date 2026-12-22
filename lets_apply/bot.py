@@ -9,7 +9,7 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.storage.memory import SimpleEventIsolation
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from . import application_bot
+from . import application_bot, privacy
 from .application_bot import contains_button
 from .demo import DEMO_COMMANDS, changed_rate, publications
 from .models import Outcome
@@ -24,6 +24,8 @@ HELP = (
     "/today — находки за 24 часа и ближайшие шаги\n"
     "/check — заказы, где нужно уточнить условия\n"
     "/pause и /resume — управлять находками. Напоминания остаются\n"
+    "/settings — пороги уведомлений и пауза\n"
+    "/privacy — хранение и удаление данных · /delete_my_data\n"
     "/saved — закладки. «Скрыть» убирает заказ из закладок.\n"
     "/applications — активные и закрытые сделки. На карточке нажми «Сделка», "
     "затем «Уточнил» или «Откликнулся» и выбери следующий шаг.\n"
@@ -368,6 +370,7 @@ def create_dispatcher(store: Store, active_sources: tuple[Source, ...] = SOURCES
     owner = OwnerPrivateChat(store.owner_id)
     router.message.filter(owner)
     router.callback_query.filter(owner)
+    privacy.register(router)
     router.message.register(start, CommandStart())
     router.message.register(start, Command("demo", "help"))
     router.message.register(pilot, Command("pilot"))

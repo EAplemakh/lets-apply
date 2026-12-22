@@ -45,4 +45,12 @@ logs/
 *.log*
 *.pdf
 *.eml
-feeds.yaml
+feeds*.yaml
+feeds*.yml
+!feeds.example.yaml
+*.fernet
+*.enc
+*.pdf.*
+*.PDF
+*.EML
+restore/

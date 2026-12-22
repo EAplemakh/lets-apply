@@ -4,3 +4,4 @@
 !uv.lock
 !.python-version
 !lets_apply/**/*.py
+!profile.example.yaml

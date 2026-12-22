@@ -1,0 +1,56 @@
+x-runtime: &runtime
+  image: ${COMPOSE_PROJECT_NAME:-lets-apply}-bot:local
+  user: "${APP_UID:-10001}:${APP_GID:-10001}"
+  read_only: true
+  tmpfs:
+    - /tmp:mode=1777,noexec,nosuid,nodev,size=64m
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging:
+    driver: local
+    options:
+      max-size: "2m"
+      max-file: "3"
+
+services:
+  bot:
+    <<: *runtime
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      LETS_APPLY_CONFIG: /config
+    volumes:
+      - type: bind
+        source: ${APP_HOME:-./private}/config
+        target: /config
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${APP_HOME:-./private}/data
+        target: /app/data
+        bind: {create_host_path: false}
+
+  backup:
+    <<: *runtime
+    profiles: [maintenance]
+    entrypoint: [python, -m, lets_apply.backup]
+    network_mode: none
+    volumes:
+      - type: bind
+        source: ${APP_HOME:-./private}/data
+        # SQLite may need to create WAL sidecars even with mode=ro.
+        target: /app/data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${BACKUP_DIR:-./backups}
+        target: /app/backups
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KEY_DIR:-./secrets}
+        target: /app/secrets
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${APP_HOME:-./private}/restore
+        target: /app/restore
+        bind: {create_host_path: false}

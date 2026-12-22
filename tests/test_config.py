@@ -57,3 +57,16 @@ async def test_invalid_profile_not_silently_replaced(polling, tmp_path):
     with pytest.raises(SystemExit, match="Проверь YAML"):
         await main()
     polling.assert_not_awaited()
+
+
+async def test_mounted_config_instead_of_local_dotenv(monkeypatch, polling, tmp_path):
+    config = tmp_path / "config"
+    config.mkdir()
+    (tmp_path / ".env").write_text("BOT_TOKEN=bad\nOWNER_ID=invalid\n")
+    (tmp_path / "profile.yaml").write_text("invalid: [")
+    (config / ".env").write_text("BOT_TOKEN=123:dummy\nOWNER_ID=101\n")
+    monkeypatch.setenv("LETS_APPLY_CONFIG", str(config))
+    await main()
+    polling.assert_awaited_once()
+    assert polling.await_args.args[0].id == 123
+    assert "workers" in polling.await_args.kwargs

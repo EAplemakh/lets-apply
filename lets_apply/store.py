@@ -5,10 +5,11 @@ from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import Literal
 
 from pydantic import TypeAdapter
-from sqlalchemy import Select, and_, func, or_, select, text, update
+from sqlalchemy import Select, and_, case, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .applications import INPUT, MSK, Action, Deal, Step, parse_step, suggested
@@ -25,12 +26,14 @@ from .collection import (
 from .database import (
     ApplicationEvent,
     ApplicationForm,
+    Instance,
     Notice,
     Order,
     Paused,
     Publication,
     SourceErrorEvent,
     SourceState,
+    Thresholds,
 )
 from .models import Job, Outcome
 from .profile import Profile
@@ -105,6 +108,125 @@ class Store:
             await session.execute(text("BEGIN IMMEDIATE"))
             yield session
 
+    async def instance(self) -> Instance:
+        async with self.sessions() as session:
+            return (await session.scalars(select(Instance))).one()
+
+    async def stopped(self) -> bool:
+        return (await self.instance()).stopped
+
+    async def restart(self) -> None:
+        async with self._transaction() as session:
+            await session.execute(update(Instance).values(stopped=False))
+
+    async def erase(self) -> None:
+        # The caller stops and joins the workers before entering this transaction.
+        async with self._transaction() as session:
+            for model in (
+                Notice,
+                ApplicationForm,
+                ApplicationEvent,
+                Publication,
+                Order,
+                SourceErrorEvent,
+                SourceState,
+                Paused,
+                Thresholds,
+            ):
+                await session.execute(delete(model).where(model.owner_id == self.owner_id))
+            await session.execute(update(Instance).values(stopped=True))
+        async with self.sessions() as session:
+            await session.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+
+    async def preferences(self) -> Thresholds | None:
+        async with self.sessions() as session:
+            return await session.get(Thresholds, self.owner_id)
+
+    async def set_thresholds(self, values: tuple[int, int] | None) -> None:
+        async with self._transaction() as session:
+            # Reconsider queued first sends only when settings change. A pause alone
+            # must not drop a finding just because its freshness score has fallen.
+            await session.execute(
+                update(Notice)
+                .where(
+                    Notice.owner_id == self.owner_id,
+                    Notice.status.in_(("pending", "sending")),
+                    Notice.message_id.is_(None),
+                    Notice.kind.in_(("card", "digest")),
+                )
+                .values(recheck=True)
+            )
+            if values is None:
+                await session.execute(
+                    delete(Thresholds).where(Thresholds.owner_id == self.owner_id)
+                )
+            else:
+                fit, check = values
+                await session.merge(
+                    Thresholds(owner_id=self.owner_id, notify_fit=fit, notify_check=check)
+                )
+
+    async def _profile(self, session: AsyncSession) -> Profile:
+        # One consistent pair of thresholds per batch, including after a restart.
+        if "profile" not in session.info:
+            profile = self.profile
+            if prefs := await session.get(Thresholds, self.owner_id):
+                profile = profile.model_copy(
+                    update={
+                        "notify_fit": prefs.notify_fit,
+                        "notify_check": prefs.notify_check,
+                    }
+                )
+            session.info["profile"] = profile
+        return session.info["profile"]
+
+    async def prune(self, now: datetime) -> None:
+        cutoff = int((now - timedelta(days=14)).timestamp())
+        async with self._transaction() as session:
+            await session.execute(
+                delete(SourceErrorEvent).where(
+                    SourceErrorEvent.owner_id == self.owner_id,
+                    SourceErrorEvent.created < cutoff,
+                )
+            )
+            # Give rows archived before migration 0007 a full grace period.
+            await session.execute(
+                update(Publication)
+                .where(
+                    Publication.owner_id == self.owner_id,
+                    Publication.inactive_since.is_(None),
+                    or_(~Publication.listed, Publication.expires_at == 0),
+                )
+                .values(inactive_since=int(now.timestamp()))
+            )
+            eligible = select(Order.id).where(
+                Order.owner_id == self.owner_id,
+                Order.state == "new",
+                ~select(ApplicationEvent.id).where(ApplicationEvent.order_id == Order.id).exists(),
+                ~select(Publication.order_id)
+                .where(
+                    Publication.order_id == Order.id,
+                    or_(Publication.inactive_since.is_(None), Publication.inactive_since > cutoff),
+                )
+                .exists(),
+            )
+            ids = set(await session.scalars(eligible))
+            if not ids:
+                return
+            digests = await session.scalars(
+                select(Notice).where(
+                    Notice.owner_id == self.owner_id,
+                    Notice.kind == "digest",
+                )
+            )
+            for digest in digests:
+                digest.orders = [i for i in digest.orders or [] if i not in ids]
+                if not digest.orders:
+                    await session.delete(digest)
+            for batch in batched(ids, 500, strict=False):
+                await session.execute(delete(Publication).where(Publication.order_id.in_(batch)))
+                await session.execute(delete(Order).where(Order.id.in_(batch)))
+
     async def _order(self, session: AsyncSession, order_id: int) -> Order | None:
         return await session.scalar(
             select(Order).where(Order.owner_id == self.owner_id, Order.id == order_id)
@@ -177,6 +299,8 @@ class Store:
         row.freelance = item.freelance
         row.expires_at = int(item.expires_at.timestamp()) if item.expires_at else None
         row.checked_at = int(job.discovered_at.timestamp())
+        if row.listed:
+            row.inactive_since = None
         if previous and content(job) == content(previous):
             return row.order_id
         row.url_key = url_key(job.url)
@@ -198,7 +322,7 @@ class Store:
         snapshot = summarize(
             [posting(row) for row in active or rows],
             min(datetime.fromisoformat(row.first_seen) for row in rows),
-            self.profile,
+            await self._profile(session),
             now,
         )
         if not active:
@@ -334,12 +458,28 @@ class Store:
                         Publication.source == source,
                         Publication.listed != listed,
                     )
-                    .values(listed=listed)
+                    .values(
+                        listed=listed,
+                        inactive_since=case(
+                            (
+                                and_(
+                                    listed,
+                                    or_(
+                                        Publication.expires_at.is_(None),
+                                        Publication.expires_at > stamp,
+                                    ),
+                                ),
+                                None,
+                            ),
+                            else_=func.coalesce(Publication.inactive_since, stamp),
+                        ),
+                    )
                 )
             for external_id in batch.closed:
                 row = await session.get(Publication, (self.owner_id, source, external_id))
                 if row and row.expires_at != 0:
                     row.expires_at = 0
+                    row.inactive_since = row.inactive_since or stamp
                     ids[row.order_id] = None
             for order_id in ids:
                 order = await self._order(session, order_id)
@@ -419,6 +559,7 @@ class Store:
             ids = set()
             for row in rows:
                 ids.add(row.order_id)
+                row.inactive_since = row.inactive_since or row.expires_at
                 row.expires_at = 0
             for order_id in ids:
                 order = await self._order(session, order_id)
@@ -748,7 +889,8 @@ class Store:
                 order = await self._order(session, order_id)
                 if order and order.state != "hidden":
                     item = await self._refresh(session, order, now)
-                    if item.snapshot.result.outcome != Outcome.HIDE:
+                    result = item.snapshot.result
+                    if result.outcome != Outcome.HIDE and (not notice.recheck or result.notify):
                         items.append(item)
             if items:
                 notice.orders = [i.id for i in items]
@@ -765,7 +907,11 @@ class Store:
             return Delivery(notice, [await self._refresh(session, order, now)], event)
         item = await self._refresh(session, order, now)
         if item.state == "hidden" or (
-            notice.message_id is None and item.snapshot.result.outcome == Outcome.HIDE
+            notice.message_id is None
+            and (
+                item.snapshot.result.outcome == Outcome.HIDE
+                or (notice.recheck and not item.snapshot.result.notify)
+            )
         ):
             return None
         return Delivery(notice, [item])

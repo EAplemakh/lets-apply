@@ -89,6 +89,23 @@ class Publication(Base):
     thread_id: Mapped[int | None]
     freelance: Mapped[bool] = mapped_column(default=False)
     listed: Mapped[bool] = mapped_column(default=True)
+    inactive_since: Mapped[int | None]
+
+
+class Thresholds(Base):
+    __tablename__ = "thresholds"
+
+    owner_id: Mapped[int] = mapped_column(primary_key=True)
+    notify_fit: Mapped[int]
+    notify_check: Mapped[int]
+
+
+class Instance(Base):
+    __tablename__ = "instance"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    stopped: Mapped[bool]
+    restored_at: Mapped[int]
 
 
 class SourceState(Base):
@@ -143,6 +160,7 @@ class Notice(Base):
     due: Mapped[int]
     message_id: Mapped[int | None]
     sent_at: Mapped[int | None]
+    recheck: Mapped[bool] = mapped_column(default=False)
 
 
 def migrate(connection: Connection) -> None:
@@ -163,6 +181,7 @@ async def open_database(path: Path) -> AsyncIterator[async_sessionmaker[AsyncSes
     def configure(connection: Any, _: Any) -> None:
         cursor = connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA secure_delete=ON")
         cursor.close()
 
     try:

@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 import httpx
@@ -31,7 +32,7 @@ async def search_once(
         # Never log response bodies, validation inputs or request URLs.
         error = str(exc) if isinstance(exc, SourceError) else type(exc).__name__
         delay = exc.retry_after if isinstance(exc, SourceError) else 0
-        log.warning("%s: %s", source.name, error)
+        log.warning("Search: %s", type(exc).__name__)
         await store.failed(source.name, now or store.clock(), error, delay)
 
 
@@ -112,20 +113,53 @@ async def send_pending(store: Store, bot: Bot, ready: asyncio.Event) -> None:
             await asyncio.sleep(30)
 
 
+async def cleanup(store: Store) -> None:
+    while True:
+        try:
+            await store.expire(store.clock())
+            await store.prune(store.clock())
+        except Exception as exc:
+            log.warning("Cleanup: %s", type(exc).__name__)
+        await asyncio.sleep(3600)
+
+
+@dataclass
+class Workers:
+    store: Store
+    http: httpx.AsyncClient
+    bot: Bot
+    sources: tuple[Source, ...]
+    group: asyncio.TaskGroup
+    tasks: list[asyncio.Task[None]] = field(default_factory=list)
+
+    async def start(self) -> None:
+        if self.tasks or await self.store.stopped():
+            return
+        await self.store.recover()
+        ready = self.store.ready
+        for source in self.sources:
+            self.tasks.append(
+                self.group.create_task(poll_source(self.store, self.http, ready, source))
+            )
+        self.tasks.append(self.group.create_task(send_pending(self.store, self.bot, ready)))
+        self.tasks.append(self.group.create_task(cleanup(self.store)))
+
+    async def stop(self) -> None:
+        # Even a request that was already in flight must finish unwinding before deletion.
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        self.tasks.clear()
+
+
 @asynccontextmanager
 async def background(
     store: Store, http: httpx.AsyncClient, bot: Bot, sources: tuple[Source, ...] = SOURCES
-) -> AsyncIterator[None]:
-    await store.recover()
-    ready = store.ready
+) -> AsyncIterator[Workers]:
     async with asyncio.TaskGroup() as group:
-        searches = [
-            group.create_task(poll_source(store, http, ready, source)) for source in sources
-        ]
-        sender = group.create_task(send_pending(store, bot, ready))
+        workers = Workers(store, http, bot, sources, group)
+        await workers.start()
         try:
-            yield
+            yield workers
         finally:
-            for search in searches:
-                search.cancel()
-            sender.cancel()
+            await workers.stop()
