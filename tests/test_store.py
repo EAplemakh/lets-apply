@@ -3,9 +3,9 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 
-from lets_apply.collection import Posting, same_order, url_key
+from lets_apply.collection import Batch, Posting, same_order, url_key
 from lets_apply.database import Order, Publication, open_database
 from lets_apply.demo import changed_rate, example, publications
 from lets_apply.models import Budget, Cost, Outcome, Status
@@ -80,6 +80,23 @@ async def test_owner_isolation_and_concurrent_import(store):
     assert await other.saved(NOW) == []
     (separate,) = await other.ingest([A], NOW)
     assert separate.id != current.id
+
+
+async def test_simultaneous_feeds_do_not_rely_on_sqlite_busy_timeout(store):
+    # Simulate another import taking longer than the driver's busy timeout.
+    @event.listens_for(store.sessions.kw["bind"].sync_engine, "checkout")
+    def no_wait(connection, *_):
+        connection.execute("PRAGMA busy_timeout=0")
+
+    names = ("First", "Second", "Third", "Fourth")
+    results = await asyncio.gather(
+        *(store.complete_search(name, Batch([replace(A, source=name)]), NOW) for name in names),
+        return_exceptions=True,
+    )
+    assert results == [None] * len(names)
+    for name in names:
+        assert (await store.source_state(name)).success == NOW.timestamp()
+    assert len((await store.find(names[0], A.external_id, NOW)).snapshot.links) == len(names)
 
 
 async def test_manual_merge_preserves_bookmark_and_rejects_stale_click(store):

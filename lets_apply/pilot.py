@@ -10,6 +10,7 @@ from sqlalchemy import func, select, text
 
 from .applications import MSK, Action, Deal
 from .database import ApplicationEvent, Notice, Order, Publication, SourceErrorEvent, SourceState
+from .feeds import WWR_URLS
 from .models import Outcome
 from .sources import Source
 from .store import Store
@@ -22,11 +23,11 @@ class Finding:
     state: str
 
 
-async def report(store: Store, names: tuple[str, ...], now: datetime) -> list[str]:
+async def report(store: Store, sources: tuple[Source, ...], now: datetime) -> list[str]:
     owner = store.owner_id
     since = now - timedelta(days=14)
     start, end = int(since.timestamp()), int(now.timestamp())
-    groups: dict[str, set[int]] = {name: set() for name in names}
+    groups: dict[str, set[int]] = {s.name: set() for s in sources}
     found: dict[int, Finding] = {}
     delivered: set[int] = set()
     delays: dict[int, int] = {}
@@ -129,23 +130,30 @@ async def report(store: Store, names: tuple[str, ...], now: datetime) -> list[st
         unknown = sum(issues[k, "unknown"] for k in kinds)
         lines.append(f"{label} · не доставлено {failed} · без подтверждения {unknown}")
     lines.append("История ошибок и задержек ведётся с обновления 0006.")
-    for name in sorted(groups.keys() | states.keys()):
-        src = states.get(name)
-        success = (
-            datetime.fromtimestamp(src.success, MSK).strftime("%d.%m %H:%M")
-            if src and src.success is not None
-            else "—"
-        )
+    wwr = {s.name for s in sources if s.feed_url in WWR_URLS}
+    boards: dict[str, set[str]] = defaultdict(set)
+    for name in groups.keys() | states.keys():
+        boards["We Work Remotely" if name in wwr else name].add(name)
+    for board, names in sorted(boards.items()):
+        ids = set().union(*(groups.get(name, set()) for name in names))
+        successes = [
+            s.success for name in names if (s := states.get(name)) and s.success is not None
+        ]
+        success = "—"
+        if len(successes) == len(names):
+            success = datetime.fromtimestamp(min(successes), MSK).strftime("%d.%m %H:%M")
+        label = "успех" if len(names) == 1 else "все ленты проверены с"
+        failed = sum(errors[name, False] for name in names)
+        partial = sum(errors[name, True] for name in names)
         lines.append(
-            f"\n{name} · успех {success} МСК · сбоев {errors[name, False]}"
-            f" · частичных обходов {errors[name, True]}\n"
-            + funnel(groups.get(name, set()) & cohort)
+            f"\n{board} · {label} {success} МСК · сбоев {failed}"
+            f" · частичных обходов {partial}\n" + funnel(ids & cohort)
         )
     return lines
 
 
 async def pilot(message: Message, store: Store, active_sources: tuple[Source, ...]) -> None:
-    lines = await report(store, tuple(s.name for s in active_sources), store.clock())
+    lines = await report(store, active_sources, store.clock())
     page = ""
     for line in lines:
         if len(page) + len(line) > 4000:

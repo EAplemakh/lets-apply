@@ -100,10 +100,13 @@ class Store:
         self.owner_id = owner_id
         self.profile = profile
         self.ready = asyncio.Event()
+        self._writer = asyncio.Lock()
 
     @asynccontextmanager
     async def _transaction(self) -> AsyncIterator[AsyncSession]:
-        async with self.sessions.begin() as session:
+        # A large feed can hold SQLite's writer longer than the driver's busy timeout.
+        # Queue local writers before they acquire connections. Readers stay independent.
+        async with self._writer, self.sessions.begin() as session:
             # Reserve the single SQLite writer before checking identity or revision.
             await session.execute(text("BEGIN IMMEDIATE"))
             yield session

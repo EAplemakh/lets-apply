@@ -118,6 +118,7 @@ async def read_bytes(
     params: dict[str, str] | None = None,
     types: tuple[str, ...] = ("application/json",),
     validators: dict[str, str] | None = None,
+    max_bytes: int = MAX_BYTES,
 ) -> tuple[bytes | None, httpx.Headers]:
     headers = {"Accept": ", ".join(types), **(validators or {})}
     async with (
@@ -138,7 +139,7 @@ async def read_bytes(
             raise SourceError("Content-Encoding")
         data = bytearray()
         async for part in response.aiter_bytes():
-            if len(data) + len(part) > MAX_BYTES:
+            if len(data) + len(part) > max_bytes:
                 raise SourceError("size")
             data.extend(part)
         return bytes(data), response.headers

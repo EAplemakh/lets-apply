@@ -170,3 +170,58 @@ def test_items_outside_channel_do_not_count_as_full_success():
     assert parse_feed(PYTHON, xml, NOW).errors == 1
     with pytest.raises(SourceError, match="DTD"):
         parse_feed(PYTHON, b"<!DOCTYPE rss>" + rss(entry(1)), NOW)
+
+
+def test_django_uses_original_link_without_guessing_company_or_date():
+    feed = Feed(name="Django Job Board", url=feeds.DJANGO_URL)
+    xml = rss(entry(1, host="djangojobboard.com"), entry(2, host="other.example.org"))
+    batch = parse_feed(feed, xml, NOW)
+    assert batch.errors == 1
+    (item,) = batch.postings
+    assert item.job.url == "https://djangojobboard.com/jobs/1/"
+    assert item.job.title == "SQL tuning" and not item.job.company
+    assert item.job.published_at is None
+
+
+@pytest.mark.parametrize("url", feeds.WWR_URLS)
+def test_wwr_role_employment_original_link_and_expiry(url):
+    feed = Feed(name="We Work Remotely Test", url=url, minutes=60)
+    fields = (
+        "<type>Full-Time</type><region>US only</region>"
+        "<pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate>"
+        "<expires_at>Tue, 22 Dec 2026 12:00:00 GMT</expires_at>"
+    )
+    job = entry(
+        10, host="weworkremotely.com", title="Example : Engineer: Python", date=fields
+    ).replace("/jobs/10/", "/remote-jobs/example?utm_source=feed")
+    older = job.replace("10:00:00", "09:00:00")
+    for pair in [(job, older), (older, job)]:
+        batch = parse_feed(feed, rss(*pair), NOW)
+        assert batch.duplicates == 1 and not batch.errors
+        (item,) = batch.postings
+        assert item.external_id == "10"
+        assert item.job.company == "Example" and item.job.title == "Engineer: Python"
+        assert item.job.url == "https://weworkremotely.com/remote-jobs/example?utm_source=feed"
+        assert item.job.published_at == NOW - timedelta(hours=2)
+        assert item.expires_at == NOW + timedelta(days=1)
+        result = assess(item.job, PROFILE, NOW)
+        assert not result.notify and any("полный день" in r for r in result.reasons)
+        assert "US only" in item.job.text
+    for invalid in (
+        job.replace("weworkremotely.com", "elsewhere.example.org"),
+        job.replace("https:", "http:"),
+        job.replace("Tue, 22 Dec 2026", "invalid"),
+    ):
+        assert parse_feed(feed, rss(job, invalid), NOW).errors == 1
+
+
+async def test_larger_response_limit_only_for_wwr_categories():
+    wwr = Feed(name="We Work Remotely Full-Stack", url=feeds.WWR_URLS[1])
+    data = rss(entry(1, host="weworkremotely.com")) + b" " * feeds.MAX_BYTES
+    async with client(httpx.MockTransport(lambda req: response(data))) as http:
+        assert (await collect(wwr, http, NOW)).full_window
+        with pytest.raises(SourceError, match="size"):
+            await collect(OTHER, http, NOW)
+        data = b" " * (feeds.WWR_MAX_BYTES + 1)
+        with pytest.raises(SourceError, match="size"):
+            await collect(wwr, http, NOW)

@@ -5,6 +5,7 @@
 - [Автоматический поиск на Himalayas](#автоматический-поиск-на-himalayas)
 - [Hacker News и команда /sources](#hacker-news-и-команда-sources)
 - [RSS и Atom](#rss-и-atom)
+- [Django Job Board и We Work Remotely](#django-job-board-и-we-work-remotely)
 - [Как добавить источник](#как-добавить-источник)
 
 ## Автоматический поиск на Himalayas
@@ -154,6 +155,43 @@ Himalayas» ведёт на объявление. «Открыть форму н
 `minutes` от 30 до 10080 минут с учётом правил площадки. Python.org уже включён.
 Имя служит частью ключа в SQLite, для другой ленты дай новое имя.
 Не добавляй токены или приватные адреса. Файл исключён из Git и Docker.
+
+## Django Job Board и We Work Remotely
+
+Чтобы включить эти ленты, добавь нужные строки в приватный `feeds.yaml`
+рядом с `profile.yaml`. Для Docker это каталог `$APP_HOME/config`.
+Перезапусти бота и проверь каждую ленту в `/sources`. Интервал в час
+учитывает TTL в RSS We Work Remotely и частоту импорта Django Job Board.
+
+```yaml
+- name: Django Job Board
+  url: https://djangojobboard.com/feed/rss/
+  minutes: 60
+- name: We Work Remotely Backend
+  url: https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss
+  minutes: 60
+- name: We Work Remotely Full-Stack
+  url: https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss
+  minutes: 60
+- name: We Work Remotely DevOps
+  url: https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss
+  minutes: 60
+```
+
+[Django Job Board](https://djangojobboard.com/) публикует в том числе
+объявления с Python.org, Remote OK и We Work Remotely. В проверенном RSS
+есть роль, описание, ссылка и GUID. Компания и дата публикации отсутствуют.
+Бот не выводит их из адреса страницы или времени обновления ленты.
+При разных ссылках и неполных данных копии могут остаться разными заказами.
+
+Для [We Work Remotely](https://weworkremotely.com/remote-job-rss-feed)
+сохраняй полное название площадки в имени каждой ленты. Оно видно на кнопке
+со ссылкой на исходное объявление. Бот разделяет компанию и роль по первому
+двоеточию с пробелом, учитывает тип занятости, регион и срок `expires_at`.
+При повторе GUID в одной партии берёт запись с самой поздней датой публикации.
+Для трёх адресов выше лимит ответа равен 5 МиБ, поскольку Full-Stack превышает
+обычные 2 МиБ. В `/pilot` подключённые категории WWR объединяются по заказу.
+Время в сводке — самая ранняя из последних успешных проверок этих лент.
 
 ## Как добавить источник
 

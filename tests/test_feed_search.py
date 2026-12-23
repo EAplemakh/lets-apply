@@ -304,3 +304,39 @@ async def test_bad_feed_does_not_stop_search_or_resumed_delivery(store, monkeypa
             lambda m: "Python.org · Проверить" in (m.text or "")
         )
         assert "SQL tuning" in card.text
+
+
+async def test_wwr_categories_share_order_and_report_but_keep_source_links(store):
+    now = datetime.now(UTC)
+    categories = [
+        feeds.Feed(name="We Work Remotely " + category, url=url, minutes=60)
+        for category, url in zip(("Backend", "Full-Stack", "DevOps"), feeds.WWR_URLS, strict=True)
+    ]
+    sources = tuple(map(feed_source, categories))
+    old = entry(
+        10,
+        title="Example: SQL tuning",
+        date="<pubDate>Mon, 21 Dec 2020 10:00:00 GMT</pubDate><type>Contract</type>",
+        host="weworkremotely.com",
+    ).replace("/jobs/10/", "/remote-jobs/example")
+    for feed in categories[:2]:
+        for _ in range(2):
+            await store.complete_search(feed.name, feeds.parse_feed(feed, rss(old), now), now)
+    await store.failed(categories[2].name, now, "HTTP 429", 3600)
+    assert not await store.claim(now)
+    async with telegram(store, sources) as env:
+        owner = env.user(OWNER)
+        await owner.send("/sources")
+        assert all(feed.name in owner.chat.messages[-1].text for feed in categories)
+        assert "HTTP 429" in owner.chat.messages[-1].text
+        await owner.send("/pilot")
+        body = owner.chat.messages[-1].text
+        assert body.count("We Work Remotely") == 1
+        assert body.count("Новых 1") == 2 and "сбоев 1" in body
+        await owner.send("/today")
+        overview = owner.chat.messages[-1]
+        await owner.click(overview.reply_markup.inline_keyboard[0][0], message=overview)
+        card = owner.chat.messages[-1]
+        buttons = [b for row in card.reply_markup.inline_keyboard for b in row if b.url]
+        assert [b.text for b in buttons] == [f"Источник {feed.name}" for feed in categories[:2]]
+        assert {b.url for b in buttons} == {"https://weworkremotely.com/remote-jobs/example"}

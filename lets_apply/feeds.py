@@ -6,6 +6,7 @@ import json
 import re
 from dataclasses import replace
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
@@ -17,7 +18,7 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from .collection import Batch, Posting, url_key, weekly_hours
-from .http import PYTHON_URL, XML_TYPES, SourceError, client, read_bytes
+from .http import MAX_BYTES, PYTHON_URL, XML_TYPES, SourceError, client, read_bytes
 from .models import Job
 
 
@@ -48,6 +49,13 @@ class Feed(BaseModel):
 
 
 PYTHON = Feed(name="Python.org", url=PYTHON_URL)
+DJANGO_URL = "https://djangojobboard.com/feed/rss/"
+WWR_URLS = (
+    "https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss",
+    "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss",
+    "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss",
+)
+WWR_MAX_BYTES = 5 * 1024 * 1024
 
 
 def load_feeds(path: Path = Path("feeds.yaml")) -> tuple[Feed, ...]:
@@ -90,17 +98,36 @@ def posting(feed: Feed, entry: dict[str, Any], now: datetime) -> Posting:
     url = httpx.URL(link)
     if not url.host or (feed == PYTHON and url.host != "www.python.org"):
         raise ValueError("host")
+    if feed.url in (*WWR_URLS, DJANGO_URL) and (
+        url.scheme != "https" or url.host != httpx.URL(feed.url).host or url.port is not None
+    ):
+        raise ValueError("board link")
     external_id = entry.get("id", "").strip() or normalized
     title = plain(entry.get("title", ""))
     content = next((part["value"] for part in entry.get("content", []) if part.get("value")), "")
     text = plain(content or entry.get("summary", ""))
-    if not title or not text or len(title) > 300 or len(text) > 100_000 or len(external_id) > 1500:
+    if not title or not text or len(title) > 300 or len(external_id) > 1500:
         raise ValueError("entry")
     company = ""
+    expires_at = None
     if feed == PYTHON:
         role, _, employer = title.rpartition(", ")
         if role and employer:
             title, company = role, employer
+    elif feed.url in WWR_URLS:
+        employer, _, role = title.partition(": ")
+        if employer.strip() and role:
+            company, title = employer.strip(), role
+        # WWR often specifies Full-Time only in the RSS extension.
+        details = [plain(entry.get(field, "")) for field in ("type", "region")]
+        text = "\n".join(filter(None, [*details, text]))
+        if expiry := entry.get("expires_at"):
+            expires_at = parsedate_to_datetime(expiry)
+            if expires_at.tzinfo is None:
+                raise ValueError("expires_at")
+            expires_at = expires_at.astimezone(UTC)
+    if len(text) > 100_000:
+        raise ValueError("description")
     job = Job(
         title=title,
         company=company,
@@ -112,7 +139,7 @@ def posting(feed: Feed, entry: dict[str, Any], now: datetime) -> Posting:
         updated_at=entry_date(entry, "updated"),
         hours=weekly_hours(text),
     )
-    return Posting(feed.name, external_id, job)
+    return Posting(feed.name, external_id, job, expires_at=expires_at)
 
 
 def valid_structure(data: bytes, count: int) -> bool:
@@ -139,12 +166,19 @@ def parse_feed(feed: Feed, data: bytes, now: datetime) -> Batch:
     for entry in parsed.entries:
         try:
             item = posting(feed, entry, now)
-        except (ValueError, TypeError, KeyError, AttributeError, httpx.InvalidURL):
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, httpx.InvalidURL):
             errors += 1
             continue
-        if item.external_id in seen:
+        if previous := seen.get(item.external_id):
             duplicates += 1
-            continue
+            # A promoted WWR listing may also appear with an older publication date.
+            date = item.job.published_at
+            if (
+                feed.url not in WWR_URLS
+                or not date
+                or (previous.job.published_at and previous.job.published_at >= date)
+            ):
+                continue
         seen[item.external_id] = item
     if not seen:
         raise SourceError("RSS/Atom · нет пригодных записей")
@@ -168,7 +202,10 @@ async def collect(
         validators["If-None-Match"] = cache["etag"]
     if cache.get("last-modified"):
         validators["If-Modified-Since"] = cache["last-modified"]
-    data, headers = await read_bytes(http, feed.url, types=XML_TYPES, validators=validators)
+    limit = WWR_MAX_BYTES if feed.url in WWR_URLS else MAX_BYTES
+    data, headers = await read_bytes(
+        http, feed.url, types=XML_TYPES, validators=validators, max_bytes=limit
+    )
     if data is None:
         batch = Batch([])
     else:
