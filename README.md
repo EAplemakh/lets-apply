@@ -76,5 +76,7 @@ chmod 600 .env profile.yaml
 
 [Команды и профиль](docs/usage.md) · [Архитектура и оценка](docs/architecture.md) · [Источники и RSS](docs/sources.md) · [Docker и резервные копии](docs/deployment.md)
 
+[Спецификация ML-модели](docs/ml.md) · [План сессий и прогресс](docs/ml-progress.md) · [Практикум](docs/ml-workshop.md)
+
 `make check` запускает Ruff, mypy и pytest. [GitHub Actions](.github/workflows/check.yml)
 дополнительно проверяет демо, сборку контейнера и восстановление базы из копии.
